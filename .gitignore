@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.venv/
+venv/
+data/processed/*.db
+data/processed/*.sqlite
+data/processed/*.csv
+data/processed/chroma_db/
+
+# Raw downloads, migration archives, and temporary processing files
+CCDB_Export_*.csv
+archive/
+data/processed/.complaints-*
+data/processed/*.tmp
+
+.DS_Store
+
+.venv-1/
+
+# Generated evaluation runs; the shared reference dataset remains source-controlled.
+evaluation/results/
