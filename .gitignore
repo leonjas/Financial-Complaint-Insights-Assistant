@@ -4,10 +4,8 @@ __pycache__/
 .env
 .venv/
 venv/
-data/processed/*.db
-data/processed/*.sqlite
-data/processed/*.csv
-data/processed/chroma_db/
+data/raw/
+data/processed/
 
 # Raw downloads, migration archives, and temporary processing files
 CCDB_Export_*.csv

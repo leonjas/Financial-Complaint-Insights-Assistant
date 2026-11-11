@@ -1,0 +1,158 @@
+version: 1
+name: Financial Complaint Insights
+business_rules:
+  - One row in complaint_facts is one distinct complaint, not one consumer or transaction.
+  - Counts include complaints without eligible narratives unless explicitly filtered.
+  - A complaint is a consumer allegation, not a verified event.
+  - Category label matching does not classify narrative concepts; absent labels do not establish zero concept complaints.
+  - Never infer customer complaint rates, market share, money amounts, demographics or causality; these fields are absent.
+  - Null company/subcategory values mean missing information, not a company called Unknown.
+  - Percentages must disclose their filtered denominator and use NULLIF to avoid division by zero.
+  - Ask for clarification when a business definition is ambiguous (e.g. improvement, bad service, billing disputes with no exact category).
+  - Month-over-month growth uses adjacent calendar months; first month, zero prior count and incomplete months yield NULL.
+  - PostgreSQL analytics views contain no narrative text. Use RAG for qualitative evidence; retrieved examples cannot estimate population prevalence.
+metrics:
+  complaint_count:
+    description: Number of complaint records in the stated filter scope.
+    expression: COUNT(*)
+    relation: analytics.complaint_facts
+  narrative_count:
+    description: Number of records with eligible narrative text; not a count of a narrative concept.
+    expression: COUNT(*) FILTER (WHERE has_narrative)
+    relation: analytics.complaint_facts
+  share_pct:
+    description: Percentage of explicitly defined matching complaint population; denominator must be stated.
+    expression: 100.0 * numerator / NULLIF(denominator, 0)
+  monthly_growth_pct:
+    description: Standardized calendar-month complaint growth; use the computed view column, not a reimplementation.
+    expression: growth_pct
+    relation: analytics.monthly_metrics
+views:
+  complaint_facts:
+    description: Distinct complaint records; dimensions for arbitrary read-only analytical queries.
+    columns:
+      complaint_id:
+        type: text
+        description: Unique complaint identifier (text).
+      received_date:
+        type: date
+        description: Date received (date).
+      product:
+        type: text
+        description: Product category.
+      sub_product:
+        type: text
+        description: Optional sub-product category.
+      issue:
+        type: text
+        description: Official Issue label.
+      sub_issue:
+        type: text
+        description: Optional official Sub-issue label.
+      company:
+        type: text
+        description: Company name, may be null.
+      company_response:
+        type: text
+        description: Recorded company response category; not a quality score.
+      has_narrative:
+        type: boolean
+        description: Whether narrative passes basic length/placeholder eligibility (boolean).
+    sql: |
+      SELECT "Complaint ID" AS complaint_id, "Date received" AS received_date,
+             "Product" AS product, "Sub-product" AS sub_product,
+             "Issue" AS issue, "Sub-issue" AS sub_issue, "Company" AS company,
+             "Company response to consumer" AS company_response,
+             has_meaningful_narrative = 1 AS has_narrative
+      FROM public.complaints
+  dataset_info:
+    description: Current population, observed dates, configured coverage and dataset revision. Counts are not hardcoded.
+    columns:
+      complaint_count:
+        type: bigint
+        description: Total scoped complaint records.
+      narrative_count:
+        type: bigint
+        description: Eligible narrative records.
+      observed_start:
+        type: date
+        description: Earliest observed received_date.
+      observed_end:
+        type: date
+        description: Latest observed received_date.
+      scope_start:
+        type: date
+        description: Configured ingestion start date.
+      scope_end:
+        type: date
+        description: Configured ingestion end date.
+      revision:
+        type: text
+        description: Current dataset revision identifier.
+    sql: |
+      SELECT COUNT(*) AS complaint_count,
+             COUNT(*) FILTER (WHERE has_narrative) AS narrative_count,
+             MIN(received_date) AS observed_start, MAX(received_date) AS observed_end,
+             COALESCE((SELECT (summary->'scope'->>'start_date')::date FROM public.dataset_metadata WHERE singleton), MIN(received_date)) AS scope_start,
+             COALESCE((SELECT (summary->'scope'->>'end_date')::date FROM public.dataset_metadata WHERE singleton), MAX(received_date)) AS scope_end,
+             (SELECT revision FROM public.dataset_metadata WHERE singleton) AS revision
+      FROM analytics.complaint_facts
+  monthly_metrics:
+    description: Standardized counts and month-over-month growth by product. Calendar months with zero complaints are included within configured coverage.
+    columns:
+      product:
+        type: text
+        description: Product category.
+      month:
+        type: date
+        description: Calendar month start (date).
+      complaint_count:
+        type: bigint
+        description: Complaints received in that month.
+      narrative_count:
+        type: bigint
+        description: Eligible narratives received in that month.
+      is_complete_month:
+        type: boolean
+        description: Whether configured coverage includes the entire calendar month.
+      previous_count:
+        type: bigint
+        description: Prior calendar-month complaint count; null for first month.
+      growth_pct:
+        type: numeric
+        description: Percent change from previous calendar month; null for undefined/partial comparisons.
+    sql: |
+      WITH months AS (
+        SELECT generate_series(date_trunc('month', scope_start)::timestamp,
+                               date_trunc('month', scope_end)::timestamp, interval '1 month')::date AS month,
+               scope_start, scope_end FROM analytics.dataset_info
+      ), grouped AS (
+        SELECT product, date_trunc('month', received_date)::date AS month,
+               COUNT(*) AS complaint_count, COUNT(*) FILTER (WHERE has_narrative) AS narrative_count
+        FROM analytics.complaint_facts GROUP BY product, date_trunc('month', received_date)::date
+      ), calendar AS (
+        SELECT p.product, m.month, COALESCE(g.complaint_count,0) AS complaint_count,
+               COALESCE(g.narrative_count,0) AS narrative_count,
+               (m.scope_start <= m.month AND m.scope_end >= (m.month + interval '1 month - 1 day')::date) AS is_complete_month
+        FROM (SELECT DISTINCT product FROM analytics.complaint_facts) p CROSS JOIN months m
+        LEFT JOIN grouped g ON p.product = g.product AND m.month = g.month
+      ), prior AS (
+        SELECT *, LAG(complaint_count) OVER (PARTITION BY product ORDER BY month) AS previous_count,
+               LAG(is_complete_month) OVER (PARTITION BY product ORDER BY month) AS previous_complete
+        FROM calendar
+      )
+      SELECT product, month, complaint_count, narrative_count, is_complete_month, previous_count,
+             CASE WHEN is_complete_month AND previous_complete
+                  THEN ROUND(100.0 * (complaint_count - previous_count) / NULLIF(previous_count,0), 4)
+                  ELSE NULL END AS growth_pct
+      FROM prior
+verified_queries:
+  - question: How many complaints arrived in July 2025?
+    sql: SELECT COUNT(*) AS complaint_count FROM analytics.complaint_facts WHERE received_date >= DATE '2025-07-01' AND received_date < DATE '2025-08-01'
+    metrics: [complaint_count]
+  - question: What was the credit-card complaint count growth from July to August 2025?
+    sql: SELECT month, complaint_count, previous_count, growth_pct FROM analytics.monthly_metrics WHERE product = 'Credit card' AND month = DATE '2025-08-01'
+    metrics: [complaint_count, monthly_growth_pct]
+  - question: Which five companies received the most complaints?
+    sql: SELECT company, COUNT(*) AS complaint_count FROM analytics.complaint_facts WHERE company IS NOT NULL GROUP BY company ORDER BY complaint_count DESC, company LIMIT 5
+    metrics: [complaint_count]

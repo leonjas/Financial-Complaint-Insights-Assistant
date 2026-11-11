@@ -18,9 +18,10 @@ os.environ['LANGCHAIN_TRACING_V2'] = 'false'
 os.environ['ANONYMIZED_TELEMETRY'] = 'False'
 
 from evaluation.schema import DEFAULT_DATASET, ROOT, argument_errors, canonical_call, load_dataset
+from evaluation.request_guard import RequestGuard, RequestGuardStopped, CHAT_PRICES, MINI_MODEL
 
 RAGAS_VERSION = '0.4.3'
-REPORT_VERSION = 1
+REPORT_VERSION = 3
 
 
 def ragas_types():
@@ -35,8 +36,11 @@ class SelectionTrace:
     """Observe the actual completion message before any tool executes."""
     def __init__(self):
         self.calls = []
+        self.raw_model_answer = None
 
     def observe(self, message):
+        if not message.tool_calls:
+            self.raw_model_answer = message.content
         for selected in message.tool_calls or []:
             raw = selected.function.arguments
             call = {'name': selected.function.name, 'arguments': None,
@@ -136,7 +140,11 @@ async def score_case(case, calls):
             'canonical_expected_calls': expected, 'canonical_actual_calls': actual,
             'manual_review_required': any('question' in d.get('differences', {}) for d in details)})
     # Alternatives are independently authored, finite accepted plans; never derived from predictions.
-    return max(results, key=lambda r: (r['passed'], r['score'], -len(r['failure_details'])))
+    result = max(results, key=lambda r: (r['passed'], r['score'], -len(r['failure_details'])))
+    result['free_text_only_mismatch'] = bool(result['failure_details']) and all(
+        d['kind'] == 'incorrect_arguments' and set(d['differences']) == {'question'}
+        for d in result['failure_details'])
+    return result
 
 
 async def evaluate_case(case, ask):
@@ -145,7 +153,7 @@ async def evaluate_case(case, ask):
     result, request_error = {}, None
     try:
         result = ask(case.question, on_tool_selection=trace.observe)
-    except Exception as exc:
+    except (Exception, RequestGuardStopped) as exc:
         # Exceptions may contain connection credentials; retain the type, not a raw traceback.
         request_error = {'kind': 'application_exception', 'exception_type': type(exc).__name__}
     tool_errors = [{'tool': c['tool_name'], 'status': c['result'].get('status'),
@@ -163,12 +171,18 @@ async def evaluate_case(case, ask):
         scored['selection_score_before_execution_error'] = scored['score']
         scored['score'], scored['passed'] = 0.0, False
         scored['failure_details'].append({'kind': 'execution_error'})
+    scored['selection_assessment'] = (
+        'manual_review_free_text' if scored.get('free_text_only_mismatch') else
+        'reference_match' if not any(d['kind'] != 'execution_error' for d in scored['failure_details']) else
+        'reference_mismatch')
     return {'id': case.id, 'question': case.question, 'category': case.category,
             'expected_tool_calls': [c.model_dump() for c in case.expected_tool_calls],
             'accepted_alternatives': [a.model_dump() for a in case.accepted_alternatives],
             'order': case.order, 'reference_review_status': case.review_status,
             'actual_tool_calls': trace.calls, **scored,
+            'executed_tool_calls': result.get('tool_calls', []),
             'execution_error': request_error, 'tool_execution_errors': tool_errors,
+            'raw_model_answer': trace.raw_model_answer,
             'final_answer': result.get('final_answer'), 'usage': result.get('usage'),
             'answer_validation_errors': result.get('validation_errors', []),
             'elapsed_seconds': round(time.monotonic() - started, 3)}
@@ -181,6 +195,7 @@ def summarize(results, planned):
             'execution_errors': sum(bool(r['execution_error'] or r['tool_execution_errors']) for r in results),
             'scoring_errors': sum(any(d['kind'] == 'scoring_error' for d in r['failure_details']) for r in results),
             'manual_review_required': sum(r['manual_review_required'] for r in results),
+            'free_text_only_review': sum(r.get('free_text_only_mismatch', False) for r in results),
             'mean_tool_call_accuracy': sum(r['score'] for r in results) / attempted if attempted else None,
             'exact_pass_rate': sum(r['passed'] for r in results) / attempted if attempted else None}
 
@@ -210,13 +225,16 @@ def execution_plan(dataset, cases):
         low += min(r[0] for r in ranges)
         high += max(r[1] for r in ranges)
         embeddings += max(r[2] for r in ranges)
-    chat = os.getenv('OPENAI_CHAT_MODEL', 'gpt-4o-mini')
-    sql_model = os.getenv('OPENAI_SQL_MODEL', chat)
+    base_chat = os.getenv('OPENAI_CHAT_MODEL', 'gpt-4o-mini')
+    chat = os.getenv('OPENAI_TOOL_MODEL', base_chat)
+    sql_model = os.getenv('OPENAI_SQL_MODEL', base_chat)
     embedding = os.getenv('OPENAI_EMBEDDING_MODEL', 'text-embedding-3-small')
     # Pricing snapshot is explicit, not a promise or a runtime spending cap.
     estimate = None
-    if chat == sql_model == 'gpt-4o-mini' and embedding == 'text-embedding-3-small':
-        per_chat = (12000 * 0.15 + 750 * 0.60) / 1_000_000
+    if chat in CHAT_PRICES and sql_model == 'gpt-4o-mini' and embedding == 'text-embedding-3-small':
+        # Conservatively price every projected chat at the outer-model rate.
+        rates = CHAT_PRICES[chat]
+        per_chat = (12000 * rates[0] + 750 * rates[2]) / 1_000_000
         embedding_cost = embeddings * 100 * 0.02 / 1_000_000
         estimate = [round(low*per_chat + embedding_cost, 4), round(high*per_chat + embedding_cost, 4)]
     selected = {c.id for c in cases}
@@ -224,14 +242,16 @@ def execution_plan(dataset, cases):
         'case_ids': [c.id for c in cases],
         'not_selected': [{'id': c.id, 'review_status': c.review_status} for c in dataset.cases if c.id not in selected],
         'models': {'chat': chat, 'sql': sql_model, 'embedding': embedding},
+        'outer_agent_parameters': {'temperature': 0.1, 'reasoning_effort': 'none' if chat == MINI_MODEL else None},
         'projected_chat_requests': [low, high], 'projected_query_embedding_requests_up_to': embeddings,
         'judge_requests': 0, 'narrative_embedding_requests': 0,
         'application_logical_call_ceiling': {'chat': len(cases)*31, 'query_embedding': len(cases)*12},
         'retry_note': 'Logical ceilings exclude SDK retries: chat requests can have 2 HTTP attempts; embedding requests up to 6. Actual plans can differ from references.',
-        'estimated_usd': estimate, 'pricing_checked': '2026-11-10',
-        'pricing_sources': ['https://developers.openai.com/api/docs/models/gpt-4o-mini',
+        'estimated_usd': estimate, 'pricing_checked': '2026-11-11',
+        'pricing_sources': ['https://developers.openai.com/api/docs/models/gpt-5.4-mini',
+                            'https://developers.openai.com/api/docs/models/gpt-4o-mini',
                             'https://developers.openai.com/api/docs/models/text-embedding-3-small'],
-        'estimate_assumptions': '12,000 input + 750 output tokens per chat; 100 tokens per query embedding; standard uncached rates $0.15/$0.60/$0.02 per million respectively. Not measured usage or a spending cap. Recheck prices before approval; unknown model pricing is not guessed.',
+        'estimate_assumptions': '12,000 input + 750 output tokens per chat; 100 tokens per query embedding; all chats conservatively priced at the configured outer-model uncached rates; embeddings $0.02 per million. Not measured usage or a spending cap. Recheck prices before approval; unknown model pricing is not guessed.',
         'approval_required': True,
         'data_sent_on_live_run': 'Questions, tool schemas, SQL/schema context, tool results, and retrieved complaint evidence go to configured OpenAI APIs. Ragas scoring itself is local.'}
 
@@ -265,37 +285,51 @@ def save_report(path, report):
     temporary.replace(path)
 
 
-async def run_live(dataset, cases, path, dataset_path):
+async def run_live(dataset, cases, path, dataset_path, max_requests=25, max_requests_per_case=8):
     from tool_calling import ComplaintToolAgent
     verify_live_dataset(dataset)
     ragas_types()  # Dependency/version failure must happen before paid requests.
+    guard = RequestGuard(max_requests, max_requests_per_case,
+                         outer_model=execution_plan(dataset, cases)['models']['chat'])
     report = {'report_version': REPORT_VERSION, 'mode': 'live_application', 'status': 'running',
         'started_at': datetime.now(timezone.utc).isoformat(), 'dataset_id': dataset.dataset_id,
         'dataset_sha256': hashlib.sha256(Path(dataset_path).read_bytes()).hexdigest(),
         'source_sha256': source_hash(), 'dataset_revision': dataset.scope.revision,
         'ragas_version': RAGAS_VERSION, 'normalization_version': 1,
         'package_versions': {name: version(name) for name in ['ragas','openai','chromadb','pydantic','tiktoken']},
-        'plan': execution_plan(dataset, cases), 'cases': [], 'summary': summarize([], len(cases))}
+        'plan': execution_plan(dataset, cases), 'cases': [], 'summary': summarize([], len(cases)),
+        'api_accounting': guard.report()}
     save_report(path, report)
     try:
         for case in cases:
+            guard.start_case(case.id)
             # A fresh application request, with no reference calls injected into its prompt.
             def ask(question, **kwargs):
                 verify_live_dataset(dataset)
                 result = ComplaintToolAgent().ask(question, **kwargs)
                 verify_live_dataset(dataset)
                 return result
-            item = await evaluate_case(case, ask)
+            with guard.installed():
+                item = await evaluate_case(case, ask)
+            item['api_usage'] = guard.summary(case.id)
             report['cases'].append(item)
             report['summary'] = summarize(report['cases'], len(cases))
+            report['api_accounting'] = guard.report()
             save_report(path, report)
-            print(case.id, 'PASS' if item['passed'] else 'FAIL', item['score'], flush=True)
-        report['status'] = 'complete'
+            label = ('PASS' if item['passed'] else 'REVIEW' if item.get('free_text_only_mismatch')
+                     and not item['execution_error'] and not item['tool_execution_errors'] else 'FAIL')
+            print(case.id, label, item['score'], flush=True)
+            if guard.stopped_reason or (len(guard.records) >= guard.max_requests and len(report['cases']) < len(cases)):
+                report['status'] = 'request_guard_stopped'
+                break
+        else:
+            report['status'] = 'complete'
     except BaseException:
         report['status'] = 'interrupted'
         raise
     finally:
         report['finished_at'] = datetime.now(timezone.utc).isoformat()
+        report['api_accounting'] = guard.report()
         save_report(path, report)
     return report
 
@@ -309,13 +343,19 @@ def main(argv=None):
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--approve-api-calls', action='store_true', help='Explicit approval after reviewing cases, calls and estimated cost.')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--max-requests', type=int, default=25, help='Hard total outbound OpenAI HTTP request cap, including retries.')
+    parser.add_argument('--max-requests-per-case', type=int, default=8, help='Hard per-case cap; any guard denial stops the run.')
     args = parser.parse_args(argv)
+    if args.max_requests < 1 or args.max_requests_per_case < 1:
+        parser.error('Request caps must be positive.')
     dataset = load_dataset(args.dataset)
     try:
         cases = select_cases(dataset, args.ids, args.limit, args.include_manual_review)
     except ValueError as exc:
         parser.error(str(exc))
     plan = execution_plan(dataset, cases)
+    plan['enforced_request_limits'] = {'total': args.max_requests, 'per_case': args.max_requests_per_case,
+        'includes_retries': True, 'dollar_cap': False}
     print(json.dumps(plan, indent=2))
     if args.output and args.output.exists():
         parser.error('Output already exists; choose a new path to preserve comparison history.')
@@ -328,7 +368,7 @@ def main(argv=None):
     if plan['estimated_usd'] is None:
         parser.error('No verified estimate for these configured models. Review and update pricing before live approval.')
     output = args.output or ROOT/'evaluation/results'/('tool-calling-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '.json')
-    report = asyncio.run(run_live(dataset, cases, output, args.dataset))
+    report = asyncio.run(run_live(dataset, cases, output, args.dataset, args.max_requests, args.max_requests_per_case))
     print(json.dumps(report['summary'], indent=2))
     return 0 if report['summary']['passed'] == len(cases) else 1
 

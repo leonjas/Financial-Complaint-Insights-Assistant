@@ -43,7 +43,7 @@ class ComplaintToolAgent:
 
         self.client = OpenAI(api_key=api_key, timeout=30.0, max_retries=1)
         self.text_sql = TextToSQL(client=self.client)
-        self.model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
+        self.model = os.getenv("OPENAI_TOOL_MODEL", os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini"))
 
         self.sql_tools = ComplaintSQLTools()
         # Reuse existing collection and avoid rebuilding embeddings.
@@ -67,7 +67,7 @@ class ComplaintToolAgent:
         return [
             {"type": "function", "function": {
                 "name": "query_complaints",
-                "description": "Answer a quantitative analytical question using dynamically generated PostgreSQL SQL grounded in the semantic model. Supports CTEs, joins between authorized views, window functions, comparisons, rankings and calculations beyond fixed tool options. SQL is validated and runs under restricted read-only permissions. Can return clarification/unsupported; never convert that to zero. Pass the complete question with relevant dates and definitions; do not invent categories.",
+                "description": "Answer a quantitative analytical question using dynamically generated PostgreSQL SQL grounded in the semantic model. Supports CTEs, joins between authorized views, window functions, comparisons, rankings and calculations beyond fixed tool options, including company-filtered counts and eligible-narrative counts using has_narrative. SQL is validated and runs under restricted read-only permissions. Can return clarification/unsupported; never convert that to zero. Pass only the quantitative subquestion with all requested company, product, date and category constraints; send consumer-described difficulties to RAG, not to SQL; do not invent categories. Do not use SQL to corroborate qualitative narrative examples or compute unrequested theme counts; legitimate label discovery and requested quantitative analysis remain supported.",
                 "parameters": {"type":"object", "properties":{"question":{"type":"string"}},
                                "required":["question"], "additionalProperties":False},
             }},
@@ -75,7 +75,7 @@ class ComplaintToolAgent:
                 "type": "function",
                 "function": {
                     "name": "analyze_complaints",
-                    "description": "Flexible structured analytics: counts, rankings, percentages and comparisons by company, product, sub-product, Issue, Sub-issue, company response, day/week/month. Group by up to three dimensions. Filter by exact stored values (OR within each field, AND between fields). Use empty group_by for totals. Discover category/company values by grouping; disclose selected categories. Cannot count arbitrary narrative concepts or fields absent from this schema.",
+                    "description": "Flexible structured analytics: counts, rankings, percentages and comparisons by company, product, sub-product, Issue, Sub-issue, company response, day/week/month. Group by up to three dimensions. Filter by exact stored values (OR within each field, AND between fields), including company. Use empty group_by for totals: matched_total counts all matching complaints; matched_narrative_total counts those with eligible narratives. Grouped rows also return narrative_count. Narrative eligibility is a stored flag, not an Issue keyword or a count of a narrative theme. Discover category/company values by grouping; disclose selected categories. Cannot count arbitrary narrative concepts or fields absent from this schema.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -97,7 +97,7 @@ class ComplaintToolAgent:
                 "type": "function",
                 "function": {
                     "name": "get_complaint_count",
-                    "description": "Count complaints from SQL population for a product/date range.",
+                    "description": "Count all complaints from SQL population for a product/date range, including complaints without eligible narratives. Cannot filter by company or category, or count narrative eligibility. For company-specific counts use analyze_complaints with an exact company filter or query_complaints preserving the company constraint; do not first compute an all-company count.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -133,7 +133,7 @@ class ComplaintToolAgent:
                 "type": "function",
                 "function": {
                     "name": "get_complaint_count_filtered",
-                    "description": "Count complaints from SQL population for a product/date range with optional issue/sub-issue keyword filtering.",
+                    "description": "Count complaints from SQL population for a product/date range with optional literal Issue/Sub-issue label substring filtering. Does not search narrative text or test narrative eligibility; never use issue_keyword='narrative' to count available narratives. Cannot filter by company: use analyze_complaints or query_complaints with that constraint. Do not add category counts to qualitative-only narrative requests.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -151,7 +151,7 @@ class ComplaintToolAgent:
                 "type": "function",
                 "function": {
                     "name": "get_complaint_count_by_issue",
-                    "description": "Count complaints from SQL population using exact CFPB Issue (and optional exact Sub-issue) matching.",
+                    "description": "Count complaints from SQL population using exact CFPB Issue (and optional exact Sub-issue) matching. Cannot filter by company; use analyze_complaints or query_complaints when a company constraint is required. Category counts do not establish narrative-theme prevalence.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -206,7 +206,7 @@ class ComplaintToolAgent:
                 "type": "function",
                 "function": {
                     "name": "retrieve_complaint_narratives",
-                    "description": "Retrieve narrative examples with citations. Apply the user's company, product, inclusive date range, and category scope BEFORE semantic search. Use exact stored labels; resolve brand aliases through SQL category/company discovery first. Results cannot establish most-common themes or population counts.",
+                    "description": "Retrieve narrative examples with citations. Apply the user's company, product, inclusive date range, and category scope BEFORE semantic search. Use exact stored labels; resolve brand aliases through SQL category/company discovery first. For qualitative-only requests, synthesize sufficient retrieved evidence without adding unrelated SQL or category counts. Results cannot establish most-common themes or population counts; use identically scoped SQL when the user also requests statistics.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -295,7 +295,8 @@ class ComplaintToolAgent:
         keys = ('count', 'rows', 'columns', 'sql', 'evidence_scope', 'product',
                 'effective_start_date', 'effective_end_date', 'filters_exact',
                 'issue_filter_exact', 'sub_issue_filter_exact', 'issue_keyword',
-                'matched_total', 'matched_narrative_total', 'definition_note', 'truncated')
+                'matched_total', 'matched_narrative_total', 'total_count', 'verified_total',
+                'scope_diagnostics', 'definition_note', 'truncated')
         for call in calls:
             result = call['result']
             payload = {key: result[key] for key in keys if key in result}
@@ -310,7 +311,129 @@ class ComplaintToolAgent:
         parts.append(limitation)
         return '\n\n'.join(parts)
 
-    def _validate_answer(self, answer, calls):
+    @staticmethod
+    def _finding_text(line):
+        """Remove presentation/citation syntax, leaving the claim to validate."""
+        text = re.sub(r'(?:#|Complaint\s*ID\s*[:#-]?\s*)\d+', '', line, flags=re.I)
+        text = re.sub(r'^\s*(?:[-*+] |\d+[.)]\s+)', '', text).strip().strip('*_')
+        text = re.sub(r'^(?:Supporting\s+complaints|(?:Supporting\s+)?(?:sources|citations)|Complaint\s+IDs?)\s*:', '', text, flags=re.I)
+        text = re.sub(r'\(\s*[,; ]*\)|\[\s*[,; ]*\]', '', text).strip(' *_,;:()[]')
+        return text if re.search(r'\w', text) else ''
+
+    @staticmethod
+    def _finding_heading(line):
+        # Markdown headings and plain title lines are boundaries, not required names.
+        line = re.sub(r'^\s*(?:[-*+] |\d+[.)]\s+)', '', line).strip()
+        title = line.strip('*_# ').rstrip(':')
+        return bool(line and (re.match(r'^#{1,6}\s+', line)
+                    or re.fullmatch(r'\*\*[^*]+\*\*:?', line)
+                    or (title.istitle() and not re.search(r'[.!?]$', title))))
+
+    def _narrative_findings(self, answer):
+        """Keep a theme's prose and following citations together across line breaks."""
+        pending, cited, gap, citation_line = [], False, False, False
+        for raw in answer.splitlines():
+            line = raw.strip()
+            if not line:
+                if pending:
+                    pending.append('')
+                gap = True
+                continue
+            ids = cited_complaint_ids(line)
+            citations_only = bool(ids) and not self._finding_text(line)
+            boundary = not citations_only and (
+                self._finding_heading(line) or re.match(r'^(?:\d+[.)]|[-*+])\s+', line)
+                or (cited and (gap or citation_line or ids))
+                or (gap and ids))
+            if boundary and pending:
+                if cited:
+                    yield '\n'.join(pending).strip()
+                pending, cited = [], False
+            pending.append(line)
+            cited = cited or bool(ids)
+            gap, citation_line = False, citations_only
+        if pending and cited:
+            yield '\n'.join(pending).strip()
+
+    @staticmethod
+    def _render_sql_results(calls):
+        """Display returned values without asking the model to restate statistics."""
+        def cell(value):
+            text = 'NULL' if value is None else str(value)
+            for character in ('\\', '`', '*', '_', '[', ']', '<', '>', '|', '#'):
+                text = text.replace(character, '\\' + character)
+            return ' '.join(text.split())
+
+        sections = []
+        for call in calls:
+            result = call['result']
+            name = call['tool_name']
+            parts = []
+            total = (result.get('verified_total') if name == 'query_complaints'
+                     else result.get('total_count') if name == 'get_complaint_trend'
+                     else result.get('count'))
+            if type(total) is int and total >= 0:
+                parts.append('Verified complaint total: **' + format(total, ',') + '**.')
+            elif name == 'analyze_complaints' and not result.get('group_by'):
+                for key, label in (('matched_total', 'Matching complaints'),
+                                   ('matched_narrative_total', 'Matching complaints with eligible narratives')):
+                    value = result.get(key)
+                    if type(value) is int and value >= 0:
+                        parts.append(label + ': **' + format(value, ',') + '**.')
+            else:
+                parts.append('SQL results')
+            scope = result.get('evidence_scope')
+            if scope:
+                parts.append('; '.join(cell(key.replace('_', ' ')) + ': ' +
+                    cell(', '.join(value) if isinstance(value, list) else value)
+                    for key, value in scope.items()))
+            elif result.get('effective_start_date'):
+                parts.append('Period: ' + cell(result['effective_start_date']) + ' to ' +
+                             cell(result.get('effective_end_date', '')) +
+                             '; product: ' + cell(result.get('product', '')))
+                for key in ('issue_keyword', 'issue_filter_exact', 'sub_issue_filter_exact'):
+                    if result.get(key):
+                        parts.append(cell(key.replace('_', ' ')) + ': ' + cell(result[key]))
+            # Rows retain all returned metrics, units/aliases, NULLs and ranking.
+            # Ungrouped analytics already displays its scalar population metrics.
+            rows = result.get('rows', [])
+            if rows and not (type(total) is int and total >= 0 and name != 'get_complaint_trend') and not (
+                    name == 'analyze_complaints' and not result.get('group_by')):
+                columns = list(dict.fromkeys(key for row in rows for key in row))
+                table = ['| ' + ' | '.join(cell(key) for key in columns) + ' |',
+                         '| ' + ' | '.join('---' for _ in columns) + ' |']
+                table += ['| ' + ' | '.join(cell(row.get(key)) for key in columns) + ' |'
+                          for row in rows[:20]]
+                parts.append('\n'.join(table))
+                if len(rows) > 20:
+                    parts.append('First 20 returned rows shown; all returned rows are in Analysis Details.')
+            elif not rows and 'rows' in result and not result.get('count') and total is None:
+                parts.append('No rows returned; this alone does not establish a population count.')
+            if result.get('truncated'):
+                parts.append('The SQL result is limited and is not the complete result set.')
+            for key in ('definition', 'definition_note', 'denominator_note'):
+                if result.get(key):
+                    parts.append(cell(key.replace('_', ' ')) + ': ' + cell(result[key]))
+            if result.get('assumptions'):
+                parts.append('Assumptions: ' + cell('; '.join(result['assumptions'])))
+            sections.append('\n\n'.join(parts))
+        return '\n\n'.join(sections)
+
+    def _render_combined_answer(self, answer, sql_calls):
+        statistics = self._render_sql_results(sql_calls)
+        findings = []
+        for block in self._narrative_findings(answer):
+            prose = '\n'.join(self._finding_text(line) for line in block.splitlines()
+                if cited_complaint_ids(line) or not self._finding_heading(line)).strip()
+            if prose:
+                findings.append(block)
+        if not findings:
+            return (statistics + '\n\nNo cited narrative findings were generated. Review the retrieved sources in Analysis Details.',
+                    ['The combined answer did not contain substantive cited narrative findings.'])
+        return (statistics + '\n\nConsumer-reported examples\n\n' + '\n\n'.join(findings)
+                + '\n\nThese findings describe retrieved examples, not population prevalence.', [])
+
+    def _validate_answer(self, answer, calls, question=''):
         rag_calls = [c['result'] for c in calls if c['tool_name'] == 'retrieve_complaint_narratives']
         sql_calls = [c for c in calls if c['tool_name'] != 'retrieve_complaint_narratives']
         successful_sql = [c for c in sql_calls if not c['result'].get('error')
@@ -354,6 +477,10 @@ class ComplaintToolAgent:
         if record_ids - ids:
             # SQL-only IDs cannot authorize prose about un-retrieved narratives.
             return self._sql_fallback(successful_sql, 'No narrative claim is inferred from these record identifiers.'), []
+        if successful_sql:
+            if ids:
+                return self._render_combined_answer(answer, successful_sql)
+            return self._render_sql_results(successful_sql), []
         return answer, []
 
     def ask(self, question: str, history=None, on_tool_selection=None) -> Dict[str, Any]:
@@ -378,7 +505,11 @@ class ComplaintToolAgent:
                     "Pass self-contained questions to query_complaints and retrieval, including resolved filters. "
                     f"{describe_scope(self.data_scope)} "
                     "For qualitative 'difficulties/themes' questions, use retrieve_complaint_narratives. "
+                    "For qualitative-only requests, once sufficient scoped evidence is retrieved, answer with citations; do not add SQL or category counts to corroborate examples or quantify themes the user did not ask to count. "
+                    "SQL discovery remains appropriate when needed to resolve company aliases or exact category labels before retrieval; combined requests still require the requested SQL analysis and RAG evidence. "
                     "For quantitative 'how many/distribution/trend' questions, use SQL tools. "
+                    "Counts of complaints with eligible/usable narratives concern a stored eligibility flag: use query_complaints with has_narrative semantics or analyze_complaints and read matched_narrative_total (narrative_count for grouped rows), not matched_total. Never interpret narrative availability as an Issue keyword or count retrieved RAG examples as the eligible population. "
+                    "Before selecting a SQL tool, ensure it supports every requested filter. Company-specific counts require analyze_complaints with the exact company filter or query_complaints with the company constraint; get_complaint_count and the other fixed count tools cannot filter by company. Do not call an all-company count first or silently drop any requested filter. "
                     "Prefer query_complaints for quantitative analysis, particularly growth, calculations, window rankings and comparisons. It generates SQL from the semantic model and executes only validated queries. "
                     "Existing structured SQL tools remain available for category discovery and simple known analyses. "
                     "If query_complaints returns clarification or unsupported, relay the definition question or limitation. Do not repeatedly retry the same ambiguous question or substitute a made-up count. "
@@ -392,6 +523,9 @@ class ComplaintToolAgent:
                     "Resolve brand aliases such as Chase to stored company names using SQL discovery; clarify ambiguous matches. Never silently drop a requested filter after an error or no_evidence. "
                     "For most-common problems, rank official Issue/Sub-issue categories with SQL in that scope and use identically scoped RAG for examples; never rank narrative themes from top-k hits. "
                     "For combined questions (count + difficulties), call BOTH SQL and RAG tools before final answer. "
+                    "Split responsibilities: delegate only the quantitative calculation to SQL and the qualitative information need to RAG; never ask query_complaints to summarize consumer narratives. "
+                    "For a simple total plus examples, prefer get_complaint_count when it supports all filters, or ungrouped analyze_complaints with exact company/product/date/category filters. Do not use a daily trend or category distribution just to obtain a total. "
+                    "The application displays SQL statistics directly from tool results. For combined answers, write the qualitative findings with supporting complaint-ID citations, inline or on a separate supporting-citation line. Preserve relevant dates, monetary amounts and durations supported by the cited evidence; paraphrases are allowed. Attribute allegations to consumers. Leave population statistics to the SQL display rather than repeating or calculating them in narrative findings. "
                     "For business-definition-sensitive categories, prefer exact CFPB Issue matching via get_complaint_count_by_issue. "
                     "When combined query uses exact Issue in SQL, pass the same Issue as metadata filter to retrieve_complaint_narratives. "
                     "If an exact Issue or Sub-issue tool returns a validation error, call list_issue_subissue_values and retry using valid exact Issue/Sub-issue values. Never report a validation error as zero complaints. "
@@ -426,12 +560,16 @@ class ComplaintToolAgent:
         total_completion_tokens = 0
         total_tokens = 0
 
+        # Keep SQL and direct RAG model settings independent of the outer agent.
+        model_options = ({"reasoning_effort": "none"}
+                         if self.model == "gpt-5.4-mini-2026-03-17" else {})
         first = self.client.chat.completions.create(
             model=self.model,
             messages=messages,
             tools=self._tool_specs(),
             tool_choice="auto",
             temperature=0.1,
+            **model_options,
         )
         assistant_msg = first.choices[0].message
         if on_tool_selection is not None:
@@ -491,6 +629,7 @@ class ComplaintToolAgent:
                 tools=self._tool_specs(),
                 tool_choice="none" if rounds == 6 else "auto",
                 temperature=0.1,
+                **model_options,
             )
             assistant_msg = followup.choices[0].message
             if on_tool_selection is not None:
@@ -508,7 +647,7 @@ class ComplaintToolAgent:
         }
 
         answer, validation_errors = self._validate_answer(assistant_msg.content or
-            'The analysis did not establish an answer within the tool-call limit. Please narrow or clarify the question.', tool_calls_log)
+            'The analysis did not establish an answer within the tool-call limit. Please narrow or clarify the question.', tool_calls_log, question=question)
         resolved = [c['result']['evidence_scope'] for c in tool_calls_log
                     if c['result'].get('evidence_scope') is not None and not c['result'].get('error')]
         return {

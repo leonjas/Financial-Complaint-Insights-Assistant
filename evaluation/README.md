@@ -1,97 +1,76 @@
-# Shared evaluation cases: phase one
+# Tool-Calling Accuracy evaluation
 
-This phase implements **Tool-Calling Accuracy only**, using `ragas==0.4.3` and the modern `ragas.metrics.collections.ToolCallAccuracy` API. The same reference dataset reserves fields for SQL Execution Accuracy, Context Precision, Answer Correctness, and Faithfulness; none of those evaluators is implemented here.
+This runner evaluates the application's actual tool selections using pinned `ragas==0.4.3`. **SQL Execution Accuracy, Context Precision, Faithfulness and Answer Correctness are not implemented or scored here.** Their optional reference fields are reserved in the shared dataset.
 
-## Commands
+## Which files to read
 
-Run from the project directory:
+| File | Purpose |
+| --- | --- |
+| `dataset.json` | Active v3 questions, primary tool plans, approved alternatives, exact filters and review notes. Start here when checking reference quality. |
+| `reference-policy.md` | Canonical acceptance rules, conditional routes and historical adjudication policy. |
+| `schema.py` | Validates reference structure and arguments against actual application tool contracts. |
+| `tool_calling_eval.py` | Captures model selections, runs deterministic Ragas scoring and saves results. |
+| `request_guard.py` | Caps actual outbound HTTP requests, including retries, and records usage/cost estimates. |
+| `references/`, `history/` | Preserved v1/v2 datasets and pre-v3 documentation/hashes. These are provenance, not competing active references. |
+| `results/` | Default destination for new live reports; the directory appears when needed and is ignored by Git. |
+
+The dataset contains 26 cases: 9 SQL, 8 RAG, 5 combined and 4 clarification/unsupported cases. Of these, 22 are ready and four remain excluded pending policy review. “Ready” describes the tool reference, not final-answer quality or completeness of future-metric labels. V3 contains reviewed post-run reference improvements; it is not an independent held-out benchmark.
+
+## Local commands
+
+From the project root:
 
 ```sh
 source .venv/bin/activate
 python -m pip install -r requirements-evaluation.txt
-
-# Validate all reference cases and print the proposed API calls and cost. No model calls.
 python -m evaluation.tool_calling_eval
-
-# Review a small proposed subset; still no API calls.
 python -m evaluation.tool_calling_eval --case july_count --case chase_august_examples
-
-# Deterministic evaluator tests. No live application evaluation.
-python -m pytest tests/test_tool_calling_evaluation.py -q
-
-# Complete local tests, including disposable PostgreSQL integration databases.
-TEST_DATABASE_URL='dbname=postgres host=/tmp' python -m pytest tests -q
+python -m pytest tests/test_tool_calling_evaluation.py tests/test_evaluation_request_guard.py -q -p no:cacheprovider
 ```
 
-Review the reference calls in `dataset.json`, review the printed plan, and obtain approval before a live run. **The command below incurs API costs and sends questions, schema/tool context, SQL results, and retrieved narrative evidence to the configured API. It has not been run as part of implementation.**
+The first two evaluator commands validate references and print a plan; they make no model calls. General setup and isolated PostgreSQL testing are documented in the [project README](../README.md).
 
-```sh
-python -m evaluation.tool_calling_eval --live --approve-api-calls --limit 3
-```
+Live runs require explicit approval for the selected cases, models, transmitted data and request caps. Pass both `--live` and `--approve-api-calls`, repeat `--case ID` for the approved cases, set `--max-requests` and `--max-requests-per-case`, and choose a new `--output` path. The CLI refuses an existing output path. Do not reuse historical approval to rerun a case. The four manual-review cases remain excluded unless their conditional policies are resolved and their inclusion is separately authorized.
 
-Remove `--limit 3` to run the 22 ready cases. Four `manual_review` cases are excluded and listed explicitly in the plan; resolve their notes first. `--include-manual-review` explicitly includes them if the review policy has been approved. `--case ID` can be repeated. Results go to a new timestamped file in `evaluation/results/`, or a new `--output PATH`. Existing report files are never silently overwritten by the CLI.
+The v1 five-case pilot, v2 remaining 17 cases, and later v3 nine-case regressions/model comparison and four-case verification have already run. Prior statements that no v3 live run had occurred were outdated. Their original reports and adjudications remain separate historical artifacts; this documentation update grants no new live-run approval. Reports may reside outside this folder when a custom output path was used.
 
-## Dataset and schema
+## What scores mean
 
-`dataset.json` is the sole shared reference dataset. `schema.py` defines strict Pydantic models and validates tool names/arguments against the application's actual function schemas without constructing clients or making database/API calls. The dataset is versioned by `dataset_id` and `schema_version`; every live result records its SHA-256. Generated reports are excluded from source control.
+The observer captures actual selected tool names, raw/parsed arguments, selection order, IDs and duplicates before dispatch. References are never inserted into the application's prompt. Ragas scores a selection-only transcript; it does not judge SQL results, retrieved evidence or the final answer.
 
-The top level contains the expected PostgreSQL revision, product/date scope and counts; a small verified category catalog; reference provenance; and the cases. Live execution rejects a mismatched data snapshot before requests and checks it around each application request.
-
-| Case field | Meaning |
+| Report field | Interpretation |
 | --- | --- |
-| `id`, `question` | Stable unique identifier and the natural-language input sent unchanged to the app. |
-| `category` | `sql_only`, `rag_only`, `combined`, or `clarification_unsupported`. |
-| `expected_tool_calls` | Primary reference sequence of `{name, arguments}` objects. Empty means no tool should be selected. |
-| `accepted_alternatives` | Finite independently reviewed equivalent plans, each with a reason; never generated from the model's trace. |
-| `order` | `flexible` for independent calls; `strict` when a later step depends on an earlier result. |
-| `reference_rationale` | Business/contract justification for the expected routing and filters. |
-| `review_status`, `review_notes` | Whether the tool reference is ready or needs an explicit policy/mapping decision. |
-| `expected_sql_result` | Optional existing independent SQL reference, retained for a future evaluator. Not scored now. |
-| `reference_context_ids` | Optional previously hand-reviewed source IDs. Existing labels are incomplete; they are not sufficient to establish Context Precision. |
-| `reference_answer` | Reserved nullable answer reference; no invented reference answers were added. |
-| `future_reference_notes` | Provenance and limitations of future-metric labels. |
+| `ragas_score` | Unmodified Ragas score for the selected approved comparison plan. Invalid calls/scoring failures can leave it unavailable. No-tool cases use a separate deterministic assertion. |
+| `score` | Guarded score; extra argument keys or execution failures can reduce it. It is not pure tool-selection accuracy. |
+| `passed` | Exact canonical match to an approved plan, with no request/tool execution failure. It does not check final-answer usefulness. |
+| `failure_details` | Reference differences, invalid calls, order problems or execution/scoring errors. A difference needs diagnosis before being called a model failure. |
+| `manual_review_required`, `free_text_only_mismatch` | Review flags, not automatic acceptance of rewritten questions. Changes only to retrieval depth do not currently receive the free-text-only label. |
+| `tool_execution_errors`, `execution_error` | Tool/backend failures or request-level exceptions, separately retained. |
+| `raw_model_answer` | Original final model text captured before application rendering. Missing text remains null, not reconstructed. |
+| `answer_validation_errors`, `final_answer` | Application validation messages and the answer after rendering. A blank validation list is not a faithfulness judgment. |
 
-The initial set contains 26 cases: 9 SQL, 8 RAG, 5 combined, and 4 clarification/unsupported. Company and Issue/Sub-issue labels were checked against read-only PostgreSQL, not fabricated. Useful SQL and narrative references from the previous files were migrated rather than discarded.
+Canonical comparison applies actual tool defaults and permitted case/whitespace/filter-list normalization. Free-text questions are otherwise compared literally. Equivalent paraphrases and unlabeled routes may therefore have low scores. Keep company, product, dates, Issue/Sub-issue and task intent strict; never ignore the question argument or automatically accept all retrieval depths. Follow `reference-policy.md` for adjudication, retaining raw scores and recording judgments separately.
 
-Ready means the **tool reference** is populated and schema-valid. It does not mean future SQL/retrieval/answer labels are complete, or that the case has passed a live test. Cases asking for unsupported populations can deliberately mention values outside the dataset without treating those values as valid filters.
+The summary's `mean_tool_call_accuracy` is the mean guarded score. It includes execution effects. Exact pass rate, raw scores, manual adjudications, execution failures and answer usability should be reported distinctly. A no-tool match verifies only that no tool was chosen, not that the clarification was correct.
 
-## Actual trace capture
+Report version 3 retains the original final model text as `raw_model_answer`, separately from `final_answer`, using the existing completion observer. No additional API call is made. Historical reports remain unchanged and do not acquire this field retroactively. A failure before the final completion leaves the raw answer null; the selection trace can survive even when a turn fails before returning its execution log.
 
-The runner calls `ComplaintToolAgent.ask(question, on_tool_selection=...)`. This optional observer receives each actual assistant completion before tool dispatch. It preserves selected names, raw argument JSON, parsed arguments, ordering, duplicate calls, and IDs even if a later API request fails. The app's normal tool execution and answer generation run unchanged; reference calls are **never** inserted into the application prompt.
+## Request limits and accounting
 
-The evaluator projects observed selections into `HumanMessage`, `AIMessage`, and `ToolCall` objects for Ragas. This is a selection-only transcript: it does not fabricate tool-return messages. Unit tests use fake completions exclusively to test this integration, and their scores are not published as live application scores.
+Ragas ToolCallAccuracy itself is deterministic and makes **zero judge requests**. A live application turn can call the outer model, the SQL model and query embeddings. It reuses existing narrative embeddings; this evaluator does not index narratives.
 
-## Scoring and comparison rules
+The guard enforces total and per-case HTTP caps before dispatch, counting SDK and application retries. Any denial stops the run. It blocks unexpected endpoints, redirects, streaming and asynchronous requests, and permits only a single short query per embedding request. Defaults are 25 total and 8 per case; each approved run must use its agreed limits. These are request limits, **not a dollar cap**.
 
-- Ragas evaluates tool names/order and argument matches, with `strict_order` determined by the case. Independent SQL/RAG calls can occur in either order; duplicate and extra calls are not discarded.
-- Expected and actual schema-valid calls receive the real Python function defaults. Category strings use only the tools' existing trim/lowercase semantics. OR filter lists are sorted/deduplicated; grouping order remains significant. Dictionary key order is normalized.
-- Free-text `question` arguments normalize whitespace and case only. Semantic paraphrases are **not** guessed equivalent. An unmatched rewritten question is flagged for manual review; it can be accepted only by adding a justified independent reference alternative and incrementing the dataset version, not by automatically copying a failed prediction into the gold labels.
-- Different SQL routes are accepted only when an explicit equivalent plan is present. A valid route not yet labeled may therefore need manual review rather than being an application bug.
-- Empty reference calls use an explicit deterministic no-tool assertion. This checks routing, not whether the eventual clarification text or refusal is correct.
-- Ragas 0.4.3 can ignore extra argument keys. Invalid schema arguments receive zero; an additional exact comparison checks for missing, changed, and unexpected arguments. A pass requires a perfect score **and** an exact match to an approved canonical plan. The unmodified `ragas_score` is retained separately from the guarded `score`; no-tool assertions have no Ragas score.
-- Request exceptions and failed tool execution receive a guarded score of zero and remain in the attempted-case denominator. The selection score before an execution failure remains visible. `clarification`, `unsupported`, and `no_evidence` tool statuses are not automatically transport/execution errors.
-- Failure details distinguish invalid calls, missing calls, unexpected calls, wrong selection, argument differences, ordering, request/tool execution errors, and scoring errors. Exact pass rate and mean guarded Tool-Calling Accuracy are reported together.
+The production default remains `gpt-4o-mini`. The approved comparison configuration supports the outer-agent snapshot `gpt-5.4-mini-2026-03-17` with reasoning `none` and temperature `0.1`; SQL remains `gpt-4o-mini` and embeddings remain `text-embedding-3-small`. During that comparison, rejected access/configuration stops the run without a fallback model.
 
-No answer-quality conclusion follows from a passing tool-call score. Likewise, a partial argument score does not mean that the changed filter was harmless.
+The HTTP ledger records requests, response model/status, reported input/output/cached tokens, latency and estimated cost. It stores no credentials or HTTP request/response bodies. Tool results, including retrieved evidence, are retained in the case report. Missing usage stays unknown, including unsuccessful requests. Cost estimates use the explicit pricing snapshot in `request_guard.py`; they are not invoices and must be reviewed before a new live approval.
 
-## Reports and reproducibility
+Tracing and Ragas telemetry are disabled by the evaluator. Transitive LangChain/LangSmith dependencies are evaluation dependencies; the application is not built on those frameworks.
 
-Each result includes case/question, expected calls and alternatives, observed calls, canonical comparisons, Ragas/guarded scores, pass/fail, failure details, execution errors, manual-review flags, answer, usage, and elapsed time. Run metadata includes reference-dataset and source-code hashes, corpus revision, model names, dependency versions, scoring/normalization versions, and timestamps. Reports are checkpointed after every case; interrupted runs explicitly show their attempted/not-run counts.
+## Reproducibility and later work
 
-Do not average the unit-test fixtures into live scores. Compare runs with the same dataset, corpus revision, normalization rules and selected IDs, or clearly disclose changes.
+Each live report records dataset/source hashes, corpus revision, models, selected cases, package versions and scoring/normalization versions. The runner checks corpus revision, coverage and counts around each case and checkpoints reports after each completed case. Interrupted runs list attempted and unrun cases.
 
-## API and dependency limits
+Preserve dataset v1/v2/v3, original raw reports and adjudication history. Do not combine scores from different model/reference/source versions into one headline accuracy. Deterministic test fixture scores are not live performance measurements.
 
-Ragas ToolCallAccuracy is deterministic and requires **zero judge calls**. Live application requests still invoke the routing model, possibly the Text-to-SQL model, and query embeddings for RAG. Existing narrative embeddings are reused; indexing is never invoked by this evaluator.
-
-The default 22-case plan projects 49–73 chat requests and up to 12 query-embedding requests if the selected plans follow the references, excluding unexpected extra calls and retries. With 12,000 input and 750 output tokens per chat plus 100 tokens per query embedding, the indicative cost is approximately **$0.11–$0.16** at the documented `gpt-4o-mini` and `text-embedding-3-small` standard rates checked on 2026-11-10. This is an estimate, **not a spend cap**. Actual context sizes, model behavior, and retries can increase cost. The plan also shows the application's much higher loop ceilings. Unknown-model pricing blocks live execution until an estimate has been reviewed and implemented.
-
-Ragas brings transitive LangChain/LangSmith packages. No LangSmith, Phoenix, or other platform integration was added; tracing and Ragas telemetry are disabled by this evaluator. The application architecture remains unchanged. Dependencies are optional for normal application use and are installed through `requirements-evaluation.txt`.
-
-## Adding cases and later metrics
-
-Add a schema-valid case with a unique ID, independently verified tool expectations and business rationale. Use real category labels, justify alternative plans, and mark ambiguous reference policies for review. Increment `dataset_id` when expectations change. Run the deterministic tests, inspect the plan, then seek approval for live requests.
-
-The other four metrics should consume these same case IDs and optional reference fields later. They still need appropriate reference construction and their own evaluators. In particular, two known relevant complaint IDs are not comprehensive relevance labels, and no answer correctness or faithfulness judgments have been generated here.
-
-Official references: [Ragas Tool Call Accuracy](https://docs.ragas.io/en/latest/concepts/metrics/available_metrics/agents/#tool-call-accuracy), [Ragas datasets](https://docs.ragas.io/en/latest/concepts/datasets/), [GPT-4o mini pricing](https://developers.openai.com/api/docs/models/gpt-4o-mini), [embedding pricing](https://developers.openai.com/api/docs/models/text-embedding-3-small).
+Future cases need independently justified reference plans and held-out questions. Future SQL/retrieval/answer metrics need their own valid labels and implementation. Existing source IDs are not exhaustive relevance judgments, and the nullable answer references are not yet gold answers. The reserved Text-to-SQL component candidate remains documented in `reference-policy.md`; it is not part of the current tool-selection run.

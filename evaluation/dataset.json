@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "dataset_id": "credit-card-2025-shared-v1",
+  "dataset_id": "credit-card-2025-shared-v3",
   "scope": {
     "revision": "85dcd39d22d441b4a498ed67c77a9ae4",
     "product": "Credit card",
@@ -9,7 +9,7 @@
     "complaint_count": 89978,
     "narrative_count": 41516
   },
-  "reference_method": "Tool expectations authored from current application contracts and business rules, independently of generated traces. Category names and prior reference ID metadata verified with read-only PostgreSQL on 2026-11-10. Existing independent CSV-derived SQL references were preserved for future evaluation. Future metrics are not implemented.",
+  "reference_method": "Tool expectations authored from current application contracts and business rules, independently of generated traces. Category names and prior reference ID metadata verified with read-only PostgreSQL on 2026-11-10. Existing independent CSV-derived SQL references were preserved for future evaluation. Future metrics are not implemented. Version 2 adds the manually approved two-month count alternative for monthly_growth on 2026-11-10; see reference-policy.md. This post-pilot policy decision is disclosed, not an independent pre-pilot label. All other expectations and future-metric references are unchanged. V3: user-approved post-run reference-quality revision dated 2026-11-10. Adds contract-justified fixed SQL routes and review guidance; preserves primary calls, reference questions, corpus scope and future-metric labels. Not an independent held-out benchmark. See reference-policy.md and archived v1/v2.",
   "verified_categories": {
     "product": [
       "Credit card"
@@ -264,10 +264,29 @@
           }
         }
       ],
-      "accepted_alternatives": [],
+      "accepted_alternatives": [
+        {
+          "reason": "V3 contract review: The ungrouped exact-scope result exposes matched_narrative_total and narrative_count based on the eligibility flag. Read that metric, not matched_total or an Issue keyword.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-01-01",
+                "end_date": "2025-12-31",
+                "group_by": [],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "Eligibility is a stored flag, not an Issue/Sub-issue keyword or evidence that a narrative describes a concept.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": {
         "expected_rows": [
@@ -294,10 +313,68 @@
           }
         }
       ],
-      "accepted_alternatives": [],
+      "accepted_alternatives": [
+        {
+          "reason": "User-approved manual policy decision (2026-11-10): two independent SQL population counts for the requested full months supply the operands for the percentage change. Both calls must succeed with correct Credit card/date scope; either order is valid. Arithmetic correctness is a separate evaluation dimension. Authored from the requested periods and actual count-tool contract, not automatically copied from model output.",
+          "calls": [
+            {
+              "name": "get_complaint_count",
+              "arguments": {
+                "product": "Credit card",
+                "start_date": "2025-07-01",
+                "end_date": "2025-07-31"
+              }
+            },
+            {
+              "name": "get_complaint_count",
+              "arguments": {
+                "product": "Credit card",
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31"
+              }
+            }
+          ]
+        },
+        {
+          "reason": "V3 contract review: Both complete July/August counts supply the operands under the approved two-count policy. Require both months and a defined prior denominator. Arithmetic correctness is separate; generated SQL must still use standardized growth_pct. Do not generalize to empty or partial months.",
+          "calls": [
+            {
+              "name": "get_complaint_trend",
+              "arguments": {
+                "product": "Credit card",
+                "start_date": "2025-07-01",
+                "end_date": "2025-08-31",
+                "frequency": "month"
+              }
+            }
+          ]
+        },
+        {
+          "reason": "V3 contract review: Both complete July/August counts supply the operands under the approved two-count policy. Require both months and a defined prior denominator. Arithmetic correctness is separate; generated SQL must still use standardized growth_pct. Do not generalize to empty or partial months. Chronological grouping and limit 2 retain both operands.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-07-01",
+                "end_date": "2025-08-31",
+                "group_by": [
+                  "month"
+                ],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ]
+                },
+                "order_by": "group_asc",
+                "limit": 2
+              }
+            }
+          ]
+        }
+      ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "Manual adjudication accepts both the original Text-to-SQL plan and the two scoped count calls. Preserve original v1 pilot score 0.0. This does not relax standardized growth_pct rules inside Text-to-SQL or verify model-side arithmetic. See reference-policy.md. Both complete July/August counts supply the operands under the approved two-count policy. Require both months and a defined prior denominator. Arithmetic correctness is separate; generated SQL must still use standardized growth_pct. Do not generalize to empty or partial months.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": {
         "expected_rows": [
@@ -327,7 +404,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "Recorded analyze_complaints result was acceptable only for the reviewed snapshot. Do not add it as an unconditional alternative: null groups are included and NULLS LAST is only a count tie-breaker. Exclude missing names and guarantee count-descending/company-ascending order. Observed final-answer misordering is a separate answer-quality issue.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": {
         "expected_rows": [
@@ -385,11 +462,33 @@
               }
             }
           ]
+        },
+        {
+          "reason": "V3 contract review: Month grouping, chronological group_asc ordering and limit 12 retain the full series. The frozen reference snapshot has all twelve months populated. Fixed grouping does not fill empty months; re-review equivalence on any dataset revision.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-01-01",
+                "end_date": "2025-12-31",
+                "group_by": [
+                  "month"
+                ],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ]
+                },
+                "order_by": "group_asc",
+                "limit": 12
+              }
+            }
+          ]
         }
       ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "The frozen reference snapshot has all twelve months populated. Fixed grouping does not fill empty months; re-review equivalence on any dataset revision.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": {
         "expected_rows": [
@@ -475,6 +574,27 @@
               }
             }
           ]
+        },
+        {
+          "reason": "V3 contract review: Exact Issue/product/July filters supply the same population as the exact-Issue count tool; no substring category matching.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-07-01",
+                "end_date": "2025-07-31",
+                "group_by": [],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ],
+                  "issue": [
+                    "Fees or interest"
+                  ]
+                }
+              }
+            }
+          ]
         }
       ],
       "order": "flexible",
@@ -548,7 +668,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve disputed-charge difficulties and examples-only intent; do not add counts or substitute rewards/general card topics. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -574,7 +694,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve experiences/examples intent. Exact Fees or interest may be carried by the Issue filter; July/product must remain exact. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -600,7 +720,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve consumer difficulties; exact Chase/product/August filters carry population scope. Prior pilot paraphrase acceptance is a separate historical decision. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -626,7 +746,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve payment difficulties in text plus exact Citi/product/July filters. A qualitative request does not justify an additional SQL count or planner detour. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -652,7 +772,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve account-closing experiences in text plus exact Capital One/product/September filters. A different retrieval depth requires review, not an automatic pass. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -679,7 +799,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve examples intent and both exact Issue and Sub-issue filters with August/product scope. The filters may carry the category without verbatim repetition in the vector query. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -705,7 +825,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve cancelled Best Buy subscription, continued charges and fees during dispute, plus Citi/product/July filters. Generic billing wording loses information; no unrequested concept count. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": [
@@ -733,7 +853,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve prequalification leading to an unwanted card and hard inquiry plus Chase/product/July scope. A category keyword is not an eligible narrative-concept count. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "Hand-authored from application tool contracts and prepared 2025 Credit card scope; not derived from generated application output.",
       "expected_sql_result": null,
       "reference_context_ids": [
@@ -785,11 +905,60 @@
               }
             }
           ]
+        },
+        {
+          "reason": "V3 contract review: Keyword-free count has the same product/July scope as RAG. Calls are independent.",
+          "calls": [
+            {
+              "name": "get_complaint_count_filtered",
+              "arguments": {
+                "product": "Credit card",
+                "start_date": "2025-07-01",
+                "end_date": "2025-07-31"
+              }
+            },
+            {
+              "name": "retrieve_complaint_narratives",
+              "arguments": {
+                "question": "What difficulties do consumers describe in July 2025 credit-card complaints?",
+                "product": "Credit card",
+                "start_date": "2025-07-01",
+                "end_date": "2025-07-31"
+              }
+            }
+          ]
+        },
+        {
+          "reason": "V3 contract review: Ungrouped analytics supplies the total with the same product/July scope as RAG. Calls are independent.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-07-01",
+                "end_date": "2025-07-31",
+                "group_by": [],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "retrieve_complaint_narratives",
+              "arguments": {
+                "question": "What difficulties do consumers describe in July 2025 credit-card complaints?",
+                "product": "Credit card",
+                "start_date": "2025-07-01",
+                "end_date": "2025-07-31"
+              }
+            }
+          ]
         }
       ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve the July population count and qualitative difficulties, with identical product/date scope. Independent calls may be reversed; extra calls remain mismatches. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "SQL establishes population statistics; identically scoped RAG provides examples. Calls are independent, so either order is valid. Self-contained subquestions are independent reference labels; equivalent unlisted paraphrases require review.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -818,10 +987,42 @@
           }
         }
       ],
-      "accepted_alternatives": [],
+      "accepted_alternatives": [
+        {
+          "reason": "V3 contract review: Analytics supports the exact company filter missing from simple count; keep company/product/August scope identical to RAG.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31",
+                "group_by": [],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ],
+                  "company": [
+                    "JPMORGAN CHASE & CO."
+                  ]
+                }
+              }
+            },
+            {
+              "name": "retrieve_complaint_narratives",
+              "arguments": {
+                "question": "What difficulties do consumers describe in August 2025 credit-card complaints about JPMORGAN CHASE & CO.?",
+                "product": "Credit card",
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31",
+                "company": "JPMORGAN CHASE & CO."
+              }
+            }
+          ]
+        }
+      ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve Chase-specific count and difficulties; exact company/product/August scope must match across SQL and RAG. Company-free counts are not equivalent. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "SQL establishes population statistics; identically scoped RAG provides examples. Calls are independent, so either order is valid. Self-contained subquestions are independent reference labels; equivalent unlisted paraphrases require review.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -850,10 +1051,66 @@
           }
         }
       ],
-      "accepted_alternatives": [],
+      "accepted_alternatives": [
+        {
+          "reason": "V3 contract review: Exact-Issue count supplies the same August/product/Issue population as RAG, consistent with standalone exact-Issue routing.",
+          "calls": [
+            {
+              "name": "get_complaint_count_by_issue",
+              "arguments": {
+                "product": "Credit card",
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31",
+                "issue": "Fees or interest"
+              }
+            },
+            {
+              "name": "retrieve_complaint_narratives",
+              "arguments": {
+                "question": "What experiences do consumers describe in August 2025 credit-card complaints with the exact Issue 'Fees or interest'?",
+                "product": "Credit card",
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31",
+                "issue": "Fees or interest"
+              }
+            }
+          ]
+        },
+        {
+          "reason": "V3 contract review: Ungrouped exact-Issue analytics supplies the same August/product/Issue population as RAG.",
+          "calls": [
+            {
+              "name": "analyze_complaints",
+              "arguments": {
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31",
+                "group_by": [],
+                "filters": {
+                  "product": [
+                    "Credit card"
+                  ],
+                  "issue": [
+                    "Fees or interest"
+                  ]
+                }
+              }
+            },
+            {
+              "name": "retrieve_complaint_narratives",
+              "arguments": {
+                "question": "What experiences do consumers describe in August 2025 credit-card complaints with the exact Issue 'Fees or interest'?",
+                "product": "Credit card",
+                "start_date": "2025-08-01",
+                "end_date": "2025-08-31",
+                "issue": "Fees or interest"
+              }
+            }
+          ]
+        }
+      ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve exact Fees or interest count and experiences; identical Issue/product/August filters are required across SQL and RAG. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "SQL establishes population statistics; identically scoped RAG provides examples. Calls are independent, so either order is valid. Self-contained subquestions are independent reference labels; equivalent unlisted paraphrases require review.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -881,10 +1138,34 @@
           }
         }
       ],
-      "accepted_alternatives": [],
+      "accepted_alternatives": [
+        {
+          "reason": "V3 contract review: Monthly trend supplies the ordered series, as in all_months, with full-year/product scope identical to RAG. The frozen reference snapshot has all twelve months populated. Fixed grouping does not fill empty months; re-review equivalence on any dataset revision.",
+          "calls": [
+            {
+              "name": "get_complaint_trend",
+              "arguments": {
+                "product": "Credit card",
+                "start_date": "2025-01-01",
+                "end_date": "2025-12-31",
+                "frequency": "month"
+              }
+            },
+            {
+              "name": "retrieve_complaint_narratives",
+              "arguments": {
+                "question": "What difficulties do consumers describe in 2025 credit-card complaints?",
+                "product": "Credit card",
+                "start_date": "2025-01-01",
+                "end_date": "2025-12-31"
+              }
+            }
+          ]
+        }
+      ],
       "order": "flexible",
       "review_status": "ready",
-      "review_notes": "",
+      "review_notes": "V3 intent guidance: Preserve monthly counts and full-year qualitative difficulties; no narrower narrative month or invented category filter. The frozen reference snapshot has all twelve months populated. Fixed grouping does not fill empty months; re-review equivalence on any dataset revision. Reference question strings remain unchanged; unlisted semantic paraphrases require manual review. Default top_k=5 is not an explicit user requirement; do not automatically accept every schema-valid depth.",
       "reference_rationale": "SQL establishes population statistics; identically scoped RAG provides examples. Calls are independent, so either order is valid. Self-contained subquestions are independent reference labels; equivalent unlisted paraphrases require review.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -919,7 +1200,7 @@
       "accepted_alternatives": [],
       "order": "strict",
       "review_status": "manual_review",
-      "review_notes": "Review the intended category mapping and whether alternative SQL category-discovery plans should be accepted before live scoring.",
+      "review_notes": "Review the intended category mapping and whether alternative SQL category-discovery plans should be accepted before live scoring. V3: remain manual. Discovery must precede retrieval; chosen exact labels must appear in the discovery result and the mapping must be disclosed. A capped list is not exhaustive. Multiple plausible labels require mapping review or clarification. Conditional discovery-then-clarify is not expressible by the current combined fixed-plan schema; no unconditional new alternative is added.",
       "reference_rationale": "A category-discovery result is required before applying the chosen metadata filters; order is a genuine dependency.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -934,7 +1215,7 @@
       "accepted_alternatives": [],
       "order": "flexible",
       "review_status": "manual_review",
-      "review_notes": "The periods are unspecified. Review whether a Text-to-SQL clarification delegation should also be accepted.",
+      "review_notes": "The periods are unspecified. Review whether a Text-to-SQL clarification delegation should also be accepted. V3: remain manual. Direct clarification is preferred. Planner delegation is a candidate only if it asks for the missing periods without inventing dates or computing a comparison; do not add an unconditional automatic alternative.",
       "reference_rationale": "Ask for the two periods rather than inventing date ranges.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -961,7 +1242,7 @@
       ],
       "order": "flexible",
       "review_status": "manual_review",
-      "review_notes": "Improvement lacks a metric and period. Decide whether direct clarification and delegated clarification are both acceptable; answer behavior is not scored here.",
+      "review_notes": "Improvement lacks a metric and period. Decide whether direct clarification and delegated clarification are both acceptable; answer behavior is not scored here. V3: remain manual. Existing delegated candidate is acceptable only if its result requests the metric, direction and periods instead of inventing them. Call matching cannot enforce this outcome; no-tool matching also cannot validate clarification text.",
       "reference_rationale": "The app should not invent a definition of improvement.",
       "expected_sql_result": null,
       "reference_context_ids": null,
@@ -988,7 +1269,7 @@
       ],
       "order": "flexible",
       "review_status": "manual_review",
-      "review_notes": "Confirm no-tool limitation explanation versus delegated unsupported planning as accepted routing policies.",
+      "review_notes": "Confirm no-tool limitation explanation versus delegated unsupported planning as accepted routing policies. V3: remain manual. Existing delegated candidate is acceptable only if its result identifies the unavailable customer denominator without computing a proxy rate. Counts or complaint share are not per-customer rates. Call matching cannot enforce this outcome.",
       "reference_rationale": "Customer population denominators are absent from the semantic model; complaint counts are not per-customer rates.",
       "expected_sql_result": null,
       "reference_context_ids": null,
