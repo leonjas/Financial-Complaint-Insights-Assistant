@@ -2,7 +2,15 @@
 
 A Streamlit app for analysts exploring U.S. credit-card complaints. Ask how complaint volume changed, read what consumers reported, or ask for both in one question. The prepared 2025 snapshot contains **89,978 complaints**, including **41,516 with narratives eligible for search**. [CFPB Consumer Complaint Database](https://www.consumerfinance.gov/data-research/consumer-complaints/)
 
+**[View the demo recording (.mov)](docs/Financial-Complaint-Insights-Assistant-Demo.mov)** · **[Open Streamlit locally](http://127.0.0.1:8501)** after [starting the app](#run-locally).
+
 ![Streamlit home screen showing the 2025 dataset scope, three example analyses, and the question input](docs/streamlit-home.png)
+
+## Demo walkthrough
+
+1. **SQL trend** — “Did credit card complaints go up or down in August 2025 compared with July?”
+2. **SQL + RAG follow-up** — “How many of those August complaints were about Chase? What did one customer say happened?”
+3. **SQL + RAG with three sources** — “How many credit-card complaints were recorded in July 2025, and what difficulties did customers describe? Give three cited examples.”
 
 ## What you can ask
 
