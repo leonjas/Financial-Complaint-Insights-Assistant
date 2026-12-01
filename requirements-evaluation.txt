@@ -1,3 +1,4 @@
 -r requirements.txt
-ragas==0.4.3
+# Tool-use checks and retrieval-metric preparation. Live judging requires approval.
 jsonschema>=4,<5
+ragas==0.4.3

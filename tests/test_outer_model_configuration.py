@@ -6,14 +6,16 @@ import tool_calling
 from llm import LLMClient
 from evaluation.request_guard import MINI_MODEL
 from evaluation.schema import load_dataset
-from evaluation.tool_calling_eval import execution_plan, select_cases
+from evaluation.tool_calling.run import execution_plan, select_cases
 from test_flexible_analytics import Message
 
 
-@pytest.mark.parametrize('override',[None,MINI_MODEL])
-def test_model_override_is_scoped_to_outer_agent(monkeypatch,override):
+@pytest.mark.parametrize('base_chat',[None,'gpt-4o-mini'])
+@pytest.mark.parametrize('override',[None,'gpt-4o-mini',MINI_MODEL])
+def test_model_override_is_scoped_to_outer_agent(monkeypatch,override,base_chat):
     monkeypatch.setenv('OPENAI_API_KEY','test')
-    monkeypatch.setenv('OPENAI_CHAT_MODEL','gpt-4o-mini')
+    monkeypatch.delenv('OPENAI_CHAT_MODEL',raising=False)
+    if base_chat: monkeypatch.setenv('OPENAI_CHAT_MODEL',base_chat)
     monkeypatch.delenv('OPENAI_SQL_MODEL',raising=False)
     monkeypatch.setenv('OPENAI_EMBEDDING_MODEL','text-embedding-3-small')
     monkeypatch.delenv('OPENAI_TOOL_MODEL',raising=False)
@@ -25,7 +27,7 @@ def test_model_override_is_scoped_to_outer_agent(monkeypatch,override):
     monkeypatch.setattr(tool_calling,'dataset_scope',lambda _: {})
     monkeypatch.setattr(tool_calling,'dataset_version',lambda _: 'fixture')
     a=tool_calling.ComplaintToolAgent()
-    assert a.model==(override or 'gpt-4o-mini')
+    assert a.model==(override or MINI_MODEL)
     assert a.text_sql.model=='gpt-4o-mini'
     llm=LLMClient()
     assert llm.answer_model=='gpt-4o-mini' and llm.embedding_model=='text-embedding-3-small'

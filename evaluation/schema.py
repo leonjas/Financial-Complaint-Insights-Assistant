@@ -38,7 +38,11 @@ def argument_errors(name, arguments):
     contract = tool_contracts().get(name)
     if contract is None:
         return ['Unknown application tool: ' + name]
-    return [error.message for error in Draft202012Validator(contract['schema']).iter_errors(arguments)]
+    errors = [error.message for error in Draft202012Validator(contract['schema']).iter_errors(arguments)]
+    if isinstance(arguments, dict) and isinstance(arguments.get('question'), str):
+        if not arguments['question'].strip() or len(arguments['question']) > 4000:
+            errors.append('Tool question must contain 1–4,000 characters.')
+    return errors
 
 
 class StrictModel(BaseModel):

@@ -6,7 +6,7 @@ business_rules:
   - A complaint is a consumer allegation, not a verified event.
   - Category label matching does not classify narrative concepts; absent labels do not establish zero concept complaints.
   - Never infer customer complaint rates, market share, money amounts, demographics or causality; these fields are absent.
-  - Null company/subcategory values mean missing information, not a company called Unknown.
+  - Null company/subcategory values mean missing information, not a company called Unknown. The analytics company field exposes empty or whitespace-only names as NULL; nonblank names and raw source records are unchanged.
   - Percentages must disclose their filtered denominator and use NULLIF to avoid division by zero.
   - Ask for clarification when a business definition is ambiguous (e.g. improvement, bad service, billing disputes with no exact category).
   - Month-over-month growth uses adjacent calendar months; first month, zero prior count and incomplete months yield NULL.
@@ -51,7 +51,7 @@ views:
         description: Optional official Sub-issue label.
       company:
         type: text
-        description: Company name, may be null.
+        description: Company name; NULL includes empty and whitespace-only source names.
       company_response:
         type: text
         description: Recorded company response category; not a quality score.
@@ -61,7 +61,9 @@ views:
     sql: |
       SELECT "Complaint ID" AS complaint_id, "Date received" AS received_date,
              "Product" AS product, "Sub-product" AS sub_product,
-             "Issue" AS issue, "Sub-issue" AS sub_issue, "Company" AS company,
+             "Issue" AS issue, "Sub-issue" AS sub_issue,
+             CASE WHEN "Company" ~ '^[[:space:]]*$' THEN NULL
+                  ELSE "Company" END AS company,
              "Company response to consumer" AS company_response,
              has_meaningful_narrative = 1 AS has_narrative
       FROM public.complaints

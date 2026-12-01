@@ -1,4 +1,3 @@
-import re
 from typing import Any, Dict, List
 
 import pandas as pd
@@ -6,6 +5,8 @@ import streamlit as st
 
 from tool_calling import ComplaintToolAgent
 from dataset import dataset_scope
+from llm import cited_complaint_ids
+from trend_view import complaint_trend_view, percent_text
 
 
 APP_TITLE = "Financial Complaint Insights Assistant"
@@ -109,10 +110,7 @@ def extract_rag_rows(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def extract_complaint_ids_from_text(text: str) -> List[str]:
     if not text:
         return []
-    ids = set(re.findall(r"(?:Complaint\s*ID\s*[:#-]?\s*|#)(\d{6,})", text, flags=re.IGNORECASE))
-    if not ids:
-        ids = set(re.findall(r"\b(\d{6,})\b", text))
-    return sorted(ids)
+    return sorted(cited_complaint_ids(text))
 
 
 def render_dataset_scope() -> None:
@@ -158,8 +156,36 @@ def render_quant_metrics(tool_calls: List[Dict[str, Any]]) -> None:
 
 
 def render_assistant_content(answer_text: str, result: Dict[str, Any]) -> None:
-    # Render the entire answer: parsing prose into cards can discard qualifications.
-    st.markdown(answer_text)
+    calls = result.get('tool_calls', [])
+    trend = complaint_trend_view(calls)
+    # Recognize the previous deterministic answer in existing Streamlit sessions.
+    # A validation fallback or qualified answer must be displayed in full.
+    if (not trend or result.get('validation_errors') or
+            (answer_text != trend.answer() and
+             answer_text != ComplaintToolAgent._render_sql_results(calls, result.get('question', '')))):
+        st.markdown(answer_text)
+        return
+
+    st.markdown(trend.summary)
+    if len(trend.rows) == 2:
+        first, last, change = st.columns(3)
+        for col, label, row in zip((first, last), trend.labels, trend.rows):
+            col.metric(label, f"{row['complaint_count']:,}")
+        change.metric('Change', percent_text(trend.rows[1]['percentage_change']))
+    else:
+        st.markdown(trend.table())
+    if trend.total_note:
+        st.markdown(trend.total_note)
+    if len(trend.rows) > 1:
+        data = pd.DataFrame({trend.period: trend.labels, 'Complaints': [row['complaint_count'] for row in trend.rows]})
+        st.vega_lite_chart(data, {
+            'mark': {'type': 'line', 'point': len(data) <= 12},
+            'encoding': {
+                'x': {'field': trend.period, 'type': 'ordinal', 'sort': None},
+                'y': {'field': 'Complaints', 'type': 'quantitative'},
+                'tooltip': [{'field': trend.period}, {'field': 'Complaints', 'type': 'quantitative', 'format': ',d'}],
+            },
+        }, use_container_width=True)
 
 
 def summarize_call(call: Dict[str, Any]) -> str:
@@ -209,6 +235,15 @@ def render_analysis_details(result: Dict[str, Any], answer_text: str = "") -> No
 
     with st.expander("Analysis Details", expanded=False):
         st.write(f"Response mode: {mode}")
+
+        if len(tool_calls) == 1 and tool_calls[0].get('tool_name') == 'get_complaint_trend':
+            call = tool_calls[0]
+            st.code(call['tool_name'], language=None)
+            st.markdown('**Arguments and filters**')
+            st.json(call.get('arguments', {}))
+            st.markdown('**SQL result and calculation definitions**')
+            st.json(call.get('result', {}))
+            return
 
         if not tool_calls:
             st.write("No tool calls were executed for this response.")
@@ -276,6 +311,17 @@ def render_analysis_details(result: Dict[str, Any], answer_text: str = "") -> No
                     st.write(row.get("excerpt", ""))
 
         with st.expander("Technical Details", expanded=False):
+            if rag_rows and result.get("raw_model_answer"):
+                st.markdown("**Model draft before citation checks**")
+                st.code(result["raw_model_answer"], language=None)
+                repair = result.get("citation_repair") or {}
+                if repair.get("answer"):
+                    st.markdown("**Citation repair draft**")
+                    st.text(f"Repair status: {repair.get('status', 'unknown')}")
+                    st.code(repair["answer"], language=None)
+                if result.get("validation_errors"):
+                    st.write("Validation errors")
+                    st.json(result["validation_errors"])
             for i, call in enumerate(tool_calls, start=1):
                 st.markdown(f"Tool {i}: {call.get('tool_name', '')}")
                 st.write("Arguments")

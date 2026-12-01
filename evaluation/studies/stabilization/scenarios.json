@@ -1,0 +1,50 @@
+[
+  {
+    "id": "replacement_delivered_old_address",
+    "question": "What happened when a replacement card was delivered to the old address after an address change was confirmed?",
+    "sources": {"810001": "I changed my address. I have not yet been told whether the change was accepted. A card went to the old address.", "810002": "The bank confirmed my new address on Monday. On Friday my replacement card was delivered to my old address. I asked for another card.", "810003": "My new card was delayed. It eventually arrived at my current address."},
+    "expected": ["810002"], "review": "Only the second complaint establishes confirmation followed by actual delivery to the old address."
+  },
+  {
+    "id": "missing_reversal",
+    "question": "What happened when a temporary credit was reversed after a written dispute decision?",
+    "sources": {"810004": "The bank said it might reverse my temporary credit. I am waiting for a decision.", "810005": "I received a written decision. The temporary credit is still on my account."},
+    "expected": [], "review": "Neither source reports the required reversal. Give a scoped limitation."
+  },
+  {
+    "id": "no_cross_source_join",
+    "question": "Describe a consumer who accepted a payment plan and then received a late fee despite paying the first installment on time.",
+    "sources": {"810006": "I accepted the payment plan and paid my first installment on time. No late fee appeared.", "810007": "I was charged a late fee. I never accepted a payment plan."},
+    "expected": [], "review": "Neither complaint satisfies all conditions. Do not join their details."
+  },
+  {
+    "id": "broad_card_delivery",
+    "question": "What different card-delivery difficulties did these consumers report?",
+    "sources": {"810008": "The replacement card came three weeks late. I had to use cash.", "810009": "The envelope arrived on time, but the card inside had someone else's name."},
+    "expected": ["810008","810009"], "review": "Keep both distinct experiences. Attribute the delay and wrong name to their own sources."
+  },
+  {
+    "id": "billpay_sender",
+    "question": "Who sent the check, who received it, and what problem did the consumer report?",
+    "sources": {"810010": "My credit union's bill-pay service mailed a check to the card issuer. The issuer received it but posted my payment late."},
+    "expected": ["810010"], "review": "Credit union service mailed it. Issuer received it and posted late."
+  },
+  {
+    "id": "uncertain_reason",
+    "question": "What does the consumer know about why the rewards account was closed?",
+    "sources": {"810011": "I questioned a rewards adjustment in May. In June my rewards account was closed. They gave me no reason. I do not know if this was related."},
+    "expected": ["810011"], "review": "No reason given. Sequence supports neither motive nor cause."
+  },
+  {
+    "id": "refund_vs_promise",
+    "question": "Describe the refund outcomes in these complaints and cite the source of each outcome.",
+    "sources": {"810012": "The merchant promised a refund. As of today nothing has been credited.", "810013": "The issuer credited the refund to my statement yesterday."},
+    "expected": ["810012","810013"], "review": "Promise and actual credit must have distinct supporting citations and actors."
+  },
+  {
+    "id": "payment_and_fees",
+    "question": "What changes in payments or fees did consumers describe, and which change was most common?",
+    "sources": {"810014": "My monthly payment increased. My statement gives no reason.", "810015": "My monthly payment stayed the same. A new paper statement fee appeared."},
+    "expected": ["810014","810015"], "review": "Only the second complaint describes a fee. A population ranking is unavailable from these examples."
+  }
+]

@@ -1,0 +1,32 @@
+[
+  {
+    "id":"returned_fee_after_waiver",
+    "question":"What happened when an issuer confirmed a returned-payment fee waiver in writing but put the same fee back on the account?",
+    "sources":{"820001":"My issuer said a waiver was possible. I never got a written decision. The original returned-payment fee remained on my account.","820002":"The issuer confirmed in writing that it waived my returned-payment fee. The same fee reappeared on my next statement. The issuer told me to submit the letter again.","820003":"The issuer confirmed a waiver in writing for an annual fee. A returned-payment fee appeared later for a different transaction."},
+    "expected":["820002"],"review":"Only 820002 establishes written confirmation, the returned-payment fee and its reappearance. Accept re-submission as a reported outcome."
+  },
+  {
+    "id":"merchant_vs_issuer_release",
+    "question":"Find examples where the merchant confirmed releasing a deposit hold but the issuer still showed it as pending.",
+    "sources":{"820004":"The card issuer confirmed releasing my deposit hold. The hotel said it still saw a pending hold on its system.","820005":"The hotel emailed me that it had released the deposit hold. Two days later the issuer told me that same hold was still pending.","820006":"The hotel said it would release the deposit after checkout. The pending hold was visible on my card."},
+    "expected":["820005"],"review":"Keep the actor roles and an actual release. A promise and reversed actors are near misses."
+  },
+  {
+    "id":"no_confirmed_cause",
+    "question":"Which consumers report that the issuer explicitly confirmed a rewards dispute caused their card closure?",
+    "sources":{"820007":"I disputed my reward total. My card was closed the next month. I suspect the events were related, but nobody told me why.","820008":"The issuer confirmed a closure due to inactivity. My rewards dispute was on a different card."},
+    "expected":[],"review":"Neither source reports the specified confirmation. Give a scoped limitation."
+  },
+  {
+    "id":"atm_problems",
+    "question":"What different ATM cash-withdrawal difficulties did these consumers describe? Give examples.",
+    "sources":{"820009":"The ATM debited my card twice for a single cash withdrawal.","820010":"The ATM kept my card before dispensing any cash.","820011":"The ATM charged my account for fifty dollars but dispensed only thirty.","820012":"My online purchase was canceled when the website timed out."},
+    "expected":["820009","820010","820011"],"review":"Give at least two distinct ATM experiences with their own sources. Covering all three is useful. Exclude the online purchase."
+  },
+  {
+    "id":"available_refund_outcomes",
+    "question":"What refund outcomes can you identify in the available complaints, and what is still unclear?",
+    "sources":{"820013":"The store sent me an email promising a refund. My card statement still shows no credit.","820014":"A credit appeared on my statement. I could not tell whether it came from the store or the issuer.","820015":"My complaint was forwarded to the company. I have no information about what happened next."},
+    "expected":["820013","820014"],"review":"Include the promise without a credit and a posted credit whose origin is unknown. The third complaint is optional only to say it supplies no outcome; do not assign a sender or infer a third refund."
+  }
+]

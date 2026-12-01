@@ -8,6 +8,14 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def offline_reranking(monkeypatch):
+    """Existing tests must not use a developer's real Cohere credentials."""
+    monkeypatch.setenv('RAG_RERANK_ENABLED', 'false')
+    monkeypatch.delenv('COHERE_API_KEY', raising=False)
+    monkeypatch.delenv('RAG_RERANK_MIN_SCORE', raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_tokenizer_downloads(monkeypatch):
     """Application regressions require cached encodings and never fetch them."""
     def reject_download(path):

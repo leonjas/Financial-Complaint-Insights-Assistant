@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -12,8 +13,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import chromadb
 import pandas as pd
 
-from llm import LLMClient, evidence_token_count
-from dataset import database_url, dataset_version, project_path, load_narratives, connect_readonly
+from llm import attributed_prose, cited_complaint_ids, LLMClient, evidence_token_count, render_source_excerpts, EXCERPT_ERROR
+from dataset import database_url, dataset_version, project_path, load_narratives, connect_readonly, verified_company_label
+from reranking import CohereReranker, RerankUnavailable
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -36,6 +40,10 @@ class RetrievalItem:
     evidence_status: str = 'not_included'
 
 
+RERANK_CANDIDATE_K = 10
+MAX_EVIDENCE_ITEMS = 5
+
+
 class ComplaintRAG:
     def __init__(
         self,
@@ -50,8 +58,8 @@ class ComplaintRAG:
         self.embed_batch_size = int(os.getenv("EMBED_BATCH_SIZE", "100"))
         self.top_k = int(os.getenv("RAG_TOP_K", "5"))
         self.progress = progress
-        if self.embed_batch_size < 1 or self.top_k < 1:
-            raise ValueError("EMBED_BATCH_SIZE and RAG_TOP_K must be positive.")
+        if self.embed_batch_size < 1 or not 1 <= self.top_k <= MAX_EVIDENCE_ITEMS:
+            raise ValueError("EMBED_BATCH_SIZE must be positive; RAG_TOP_K must be between 1 and 5.")
         self._ready_signature = None
 
         self.llm = llm_client or LLMClient()
@@ -236,6 +244,7 @@ class ComplaintRAG:
                 'distance': round(source.distance, 4),
                 'citable': True,
                 'excerpt': text,
+                'evidence_format': 'numbered_sentences',
                 'excerpt_start': 0,
                 'excerpt_end': len(text),
                 'original_char_count': len(source.narrative),
@@ -389,7 +398,13 @@ class ComplaintRAG:
                                     + sql.SQL(' AND ').join(conditions), params + [value]).fetchall()
                 if len(rows) != 1:
                     candidates = conn.execute(sql.SQL('SELECT DISTINCT {} FROM complaints WHERE strpos(lower({}), lower(%s)) > 0 ORDER BY 1 LIMIT 10').format(sql.Identifier(column), sql.Identifier(column)), (value,)).fetchall()
-                    raise ValueError(f"Unknown or ambiguous exact {key}: {value!r}. Candidate stored labels: {[r[0] for r in candidates]}. Resolve the label; do not treat this as zero complaints.")
+                    labels = [r[0] for r in candidates]
+                    if key == 'company':
+                        label = verified_company_label(value, labels)
+                        if label != value:
+                            filters[key] = label
+                            continue
+                    raise ValueError(f"Unknown or ambiguous exact {key}: {value!r}. Candidate stored labels: {labels}. Resolve the label; do not treat this as zero complaints.")
             filters[key] = rows[0][0]
         return filters
 
@@ -422,31 +437,66 @@ class ComplaintRAG:
         filters = self.resolve_filters(company, product, start_date, end_date, issue, sub_issue)
         return self._search_filtered(question, top_k, filters)
 
+    def evidence_limit(self, top_k=None):
+        """The requested delivery size cannot increase the production evidence cap."""
+        requested = getattr(self, 'top_k', MAX_EVIDENCE_ITEMS) if top_k is None else top_k
+        if type(requested) is not int or not 1 <= requested <= 100:
+            raise ValueError("top_k must be an integer between 1 and 100; at most 5 sources are delivered.")
+        return min(requested, MAX_EVIDENCE_ITEMS)
+
     def _search_filtered(self, question, top_k, filters):
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Question must be a nonempty string.")
-        k = self.top_k if top_k is None else top_k
-        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 100:
-            raise ValueError("top_k must be an integer between 1 and 100.")
+        k = self.evidence_limit(top_k)
+        limit_warnings = []
+        if top_k is not None and top_k > k:
+            limit_warnings.append({'type': 'evidence_limit', 'requested_top_k': top_k,
+                'effective_top_k': k,
+                'message': 'At most five narratives are delivered per retrieval call; candidate search depth is separate.'})
+        reranker = CohereReranker()
+        candidate_k = RERANK_CANDIDATE_K if reranker.available else k
         self.ensure_index_ready()
         collection = self.chroma_client.get_or_create_collection(name=self.collection_name)
         where = self.metadata_where(filters)
         # An empty filtered corpus must not fall back to a global query or incur an API call.
         if where and not collection.get(where=where, limit=1, include=[])['ids']:
-            return [], [{'type':'no_matching_narratives', 'filters':filters,
+            return [], limit_warnings + [{'type':'no_matching_narratives', 'filters':filters,
                          'message':'No eligible narratives match these filters. This is not a count of all complaints or proof a narrative concept is absent.'}]
         vector = self.llm.embed_texts([question])[0]
-        kwargs = dict(query_embeddings=[vector], n_results=k, include=['distances','documents','metadatas'])
+        kwargs = dict(query_embeddings=[vector], n_results=candidate_k, include=['distances','documents','metadatas'])
         if where:
             kwargs['where'] = where
         items, warnings = self._parse_query_result(collection.query(**kwargs))
+        warnings = limit_warnings + warnings
         for item in items:
             if not self.matches_filters(item, filters):
                 item.citable = False
                 item.citable_reason = 'metadata_filter_mismatch'
                 warnings.append({'type':'metadata_filter_mismatch', 'complaint_id':item.complaint_id,
                                  'expected_filters':filters})
-        return items, warnings
+        if not reranker.enabled:
+            return items[:k], warnings
+        if not reranker.available:
+            reason = 'missing_api_key'
+        else:
+            # Never transmit invalid or out-of-scope sources to the reranker.
+            candidates = [item for item in items if item.citable and item.narrative.strip()]
+            if not candidates:
+                return items[:k], warnings
+            try:
+                selected, detail = reranker.rank(question, candidates, k)
+                semantic_ranks = {item.complaint_id: n for n, item in enumerate(items, 1)}
+                for row in detail['ranking']:
+                    row['semantic_rank'] = semantic_ranks[row['complaint_id']]
+                warnings.append(detail)
+                return selected, warnings
+            except RerankUnavailable as exc:
+                reason = str(exc)
+        logger.warning('Cohere reranking unavailable (%s); using Semantic Search. Relevance threshold not applied.', reason)
+        warnings.append({'type': 'rerank_fallback', 'status': 'semantic_fallback',
+            'reason': reason, 'threshold_applied': False,
+            'message': 'Cohere reranking was unavailable. Using the original Semantic Search order; no relevance threshold was applied.'})
+        return items[:k], warnings
 
     def answer_question(self, question: str, top_k: Optional[int] = None, **filters) -> Dict[str, Any]:
         retrieved, retrieval_warnings = self.search(question, top_k=top_k, **filters)
@@ -464,7 +514,7 @@ class ComplaintRAG:
             )
             return {
                 "question": question,
-                "top_k": top_k or self.top_k,
+                "top_k": self.evidence_limit(top_k),
                 "retrieved": [r.__dict__ for r in retrieved],
                 "retrieval_warnings": retrieval_warnings,
                 **evidence_details,
@@ -483,7 +533,7 @@ class ComplaintRAG:
             )
             return {
                 "question": question,
-                "top_k": top_k or self.top_k,
+                "top_k": self.evidence_limit(top_k),
                 "retrieved": [r.__dict__ for r in retrieved],
                 "retrieval_warnings": retrieval_warnings,
                 **evidence_details,
@@ -492,16 +542,35 @@ class ComplaintRAG:
             }
 
         llm_result = self.llm.answer_with_evidence(question=question, evidence_items=evidence)
-        cited = [int(n) for n in re.findall(r'\[(\d+)\]', llm_result['answer'])]
-        ids = set(re.findall(r'(?:#|Complaint\s*ID\s*[:#-]?\s*)(\d+)', llm_result['answer'], re.I))
-        if (not cited or any(n < 1 or n > len(evidence) for n in cited)
-                or ids - {e['complaint_id'] for e in evidence}):
-            llm_result['answer'] = 'The generated answer could not be verified against the retrieved citations. Please retry or inspect the retrieved evidence.'
-            llm_result['validation_error'] = 'unsupported_or_missing_citation'
+        draft = llm_result['answer']
+        try:
+            excerpts = render_source_excerpts(draft, evidence, question)
+        except ValueError:
+            excerpts = EXCERPT_ERROR
+            llm_result['validation_error'] = 'unsupported_excerpt'
+        if excerpts is not None:
+            llm_result['answer'] = excerpts
+        else:
+            def resolve_positions(match):
+                positions = [int(n) for n in re.findall(r'\d+', match.group())]
+                if any(n < 1 or n > len(evidence) for n in positions):
+                    raise ValueError('Invalid source position')
+                return ', '.join('#' + str(evidence[n-1]['complaint_id']) for n in positions)
+
+            try:
+                resolved = re.sub(r'\[\d{1,5}(?:\s*,\s*\d{1,5})*\]', resolve_positions, draft)
+                ids = cited_complaint_ids(resolved)
+                if not ids or ids - {str(e['complaint_id']) for e in evidence}:
+                    raise ValueError('Invalid complaint citation')
+                checked = attributed_prose(resolved, evidence, question)
+                llm_result['answer'] = draft if checked == resolved else checked
+            except ValueError:
+                llm_result['answer'] = 'The generated answer could not be verified against the retrieved citations. Please retry or inspect the retrieved evidence.'
+                llm_result['validation_error'] = 'unsupported_or_missing_citation'
 
         return {
             "question": question,
-            "top_k": top_k or self.top_k,
+            "top_k": self.evidence_limit(top_k),
             "retrieved": [r.__dict__ for r in retrieved],
             "retrieval_warnings": retrieval_warnings,
             **evidence_details,

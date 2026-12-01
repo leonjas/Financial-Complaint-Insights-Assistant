@@ -18,6 +18,17 @@ SOURCE_COLUMNS = [
 ]
 
 
+def verified_company_label(value, stored_labels):
+    """Expand the reviewed Chase alias only when the stored names corroborate it."""
+    if value.strip().casefold() == 'chase':
+        candidates = {name for name in stored_labels if 'chase' in name.casefold()}
+        if len(candidates) == 1:
+            label = next(iter(candidates))
+            if label.casefold() == 'jpmorgan chase & co.':
+                return label
+    return value
+
+
 def project_path(value: str) -> Path:
     path = Path(value).expanduser()
     return path if path.is_absolute() else PROJECT_DIR / path

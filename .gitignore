@@ -19,3 +19,9 @@ data/processed/*.tmp
 
 # Generated evaluation runs; the shared reference dataset remains source-controlled.
 evaluation/results/
+# Local pilot references include verbatim complaint narratives.
+/evaluation/response_quality/answer_correctness/references.json
+
+# Local reports and scratch work are not application source.
+/outputs/
+/work/

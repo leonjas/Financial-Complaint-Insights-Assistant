@@ -58,6 +58,30 @@ def test_empty_scope_does_not_embed_or_fall_back(scoped_rag):
     assert scoped_rag.llm.calls==[]
 
 
+def test_postgres_chroma_scope_survives_reranking_and_threshold(scoped_rag, monkeypatch):
+    from reranking import CohereReranker
+    import yaml
+    monkeypatch.setenv('RAG_RERANK_ENABLED','true')
+    monkeypatch.setenv('COHERE_API_KEY','offline-only')
+    monkeypatch.setenv('RAG_RERANK_MIN_SCORE','.6')
+    bodies=[]
+    def score(self, body):
+        bodies.append(body)
+        assert len(body['documents'])==2
+        for doc in body['documents']:
+            meta=yaml.safe_load(doc)
+            assert meta['company']=='Chase Bank' and meta['product']=='Credit card'
+            assert '2025-08-01' <= meta['date_received'] <= '2025-08-31'
+            assert meta['issue']=='Fees' and meta['sub_issue']=='Interest'
+        return {'results':[{'index':0,'relevance_score':.4},{'index':1,'relevance_score':.8}]}
+    monkeypatch.setattr(CohereReranker,'_request',score)
+    rows,warnings=scoped_rag.search('fees', company='Chase Bank', product='Credit card',
+        start_date='2025-08-01',end_date='2025-08-31',issue='Fees',sub_issue='Interest')
+    assert len(rows)==1 and rows[0].company=='Chase Bank'
+    assert warnings[-1]['qualifying_count']==1 and len(bodies)==1
+    assert rows[0].narrative=='A detailed complaint narrative about unexpected fees.'
+
+
 @pytest.mark.parametrize('filters',[
     {'start_date':'2025-8-01'}, {'end_date':'2025-02-30'},
     {'start_date':'2025-09-01','end_date':'2025-08-01'},

@@ -163,3 +163,36 @@ def test_agent_loop_is_bounded_and_handles_invalid_json():
     result=agent.ask('Unknown calculation')
     assert len(result['tool_calls'])==6 and choices[-1]=='none'
     assert all('error' in c['result'] for c in result['tool_calls'])
+
+
+@pytest.mark.parametrize('limit', [0,1,5,25])
+def test_ranking_sql_excludes_missing_names_sorts_ties_and_displays_top_n(analytics_reader,tmp_path,limit):
+    from tool_calling import ComplaintToolAgent
+    runner,admin_url=analytics_reader
+    companies=[f'Bank {i:02d}' for i in reversed(range(30))]+[None,None,None,'   ']
+    records=[['2025-07-01','Credit card','General','Fees','Other',
+              'A complete synthetic narrative for ranking tests.',company,'Closed',str(7100000+i)]
+             for i,company in enumerate(companies)]
+    path=tmp_path/'ranking.csv';pd.DataFrame(records,columns=REQUIRED_COLUMNS).to_csv(path,index=False)
+    prepare_data(path,admin_url,start_date='2025-01-01',end_date='2025-12-31',summary_path=tmp_path/'summary.json')
+    query=("SELECT company, COUNT(*) AS complaint_count FROM analytics.complaint_facts "
+           "WHERE product='Credit card' AND received_date BETWEEN '2025-01-01' AND '2025-12-31' "
+           "AND company IS NOT NULL AND TRIM(company) <> '' "
+           f"GROUP BY company ORDER BY complaint_count DESC, company ASC LIMIT {limit}")
+    result=TextToSQL(FakeClient([plan(query)]),runner).ask(f'Which {limit} companies have most complaints in 2025? Exclude missing names and sort ties by name.')
+    assert result['status']=='ok' and result['query_limit']==limit
+    assert [r['company'] for r in result['rows']]==[f'Bank {i:02d}' for i in range(limit)]
+    call={'tool_name':'query_complaints','result':result}
+    answer=ComplaintToolAgent._render_sql_results([call])
+    assert answer.count('| Bank ')==limit
+    assert 'NULL |' not in answer and 'First 20' not in answer
+    capped=SQLExecutor(runner.db_url,row_limit=2).execute(query.replace(f'LIMIT {limit}','LIMIT 25'))
+    assert capped['query_limit']==25 and capped['truncated'] and len(capped['rows'])==2
+
+
+def test_only_top_level_literal_sql_limit_controls_display(analytics_reader):
+    runner,_=analytics_reader
+    result=runner.execute('WITH c AS (SELECT complaint_id FROM analytics.complaint_facts LIMIT 1) SELECT complaint_id FROM c')
+    assert result['query_limit'] is None
+    result=runner.execute('SELECT complaint_id FROM analytics.complaint_facts LIMIT 2 OFFSET 1')
+    assert result['query_limit']==2 and len(result['rows'])==2

@@ -1,0 +1,453 @@
+{
+  "format": "answer-audit-sql-oracle-v1",
+  "dataset_sha256": "125cffe20471f1a948c934bb930abbd8011c205e404298d0c2f61feede005620",
+  "scope": {
+    "revision": "85dcd39d22d441b4a498ed67c77a9ae4",
+    "product": "Credit card",
+    "start_date": "2025-01-01",
+    "end_date": "2025-12-31",
+    "complaint_count": 89978,
+    "narrative_count": 41516
+  },
+  "sources": [
+    {
+      "file": "CCDB_Export_10_March_2025_through_April_2025.csv",
+      "sha256": "2e5ffd7b3c1da2ec8772a5af179594cc72a524bd6ec64780163dd8516bb97a3c",
+      "scoped_rows": 13152
+    },
+    {
+      "file": "CCDB_Export_11_May_2025_through_June_2025.csv",
+      "sha256": "c00319556fc7904d30516cc6bf216f7a9dbae9759ea1c3709152ed36c019aa12",
+      "scoped_rows": 14879
+    },
+    {
+      "file": "CCDB_Export_12_July_2025_through_August_2025.csv",
+      "sha256": "aca1348beaecec023ff208c161848c8582ac39e912294508f441d1a9f81c4d82",
+      "scoped_rows": 16024
+    },
+    {
+      "file": "CCDB_Export_13_September_2025_through_October_2025.csv",
+      "sha256": "acdfdbb8df320c829479a63c55f79364b3e3b3c4c9ab5878d13e25575b70b785",
+      "scoped_rows": 15917
+    },
+    {
+      "file": "CCDB_Export_14_November_2025_through_December_2025.csv",
+      "sha256": "d40ce5a19d4337ad4850e8753ac43f3549fdc793d5784899c61ad8ba6af29f28",
+      "scoped_rows": 14720
+    },
+    {
+      "file": "CCDB_Export_9_January_2025_through_February_2025.csv",
+      "sha256": "b1a6a0d3b5f3a09723da8cce28a595342b586aa1629bbc8ed1e103cb295c8b06",
+      "scoped_rows": 15286
+    }
+  ],
+  "reference_queries": {
+    "monthly": "SELECT substr(date,1,7)||'-01', COUNT(*) FROM facts GROUP BY substr(date,1,7) ORDER BY 1",
+    "company_ranking": "SELECT trim(company), COUNT(*) FROM facts WHERE company IS NOT NULL AND trim(company) <> '' GROUP BY trim(company) ORDER BY COUNT(*) DESC, trim(company) COLLATE BINARY ASC LIMIT 5",
+    "fees_exact_count": "SELECT COUNT(*) FROM facts WHERE date >= '2025-07-01' AND date < '2025-08-01' AND issue = 'Fees or interest'",
+    "fees_august_count_and_examples": "SELECT COUNT(*) FROM facts WHERE date >= '2025-08-01' AND date < '2025-09-01' AND issue = 'Fees or interest'",
+    "company_august_count": "SELECT COUNT(*) FROM facts WHERE date >= '2025-08-01' AND date < '2025-09-01' AND company = 'JPMORGAN CHASE & CO.'"
+  },
+  "cases": [
+    {
+      "id": "company_ranking",
+      "question": "Which five companies received the most credit-card complaints in 2025? Exclude missing company names and sort ties by company name.",
+      "expected_rows": [
+        [
+          "CAPITAL ONE FINANCIAL CORPORATION",
+          9923
+        ],
+        [
+          "CITIBANK, N.A.",
+          8620
+        ],
+        [
+          "EQUIFAX, INC.",
+          8358
+        ],
+        [
+          "TRANSUNION INTERMEDIATE HOLDINGS, INC.",
+          6600
+        ],
+        [
+          "SYNCHRONY FINANCIAL",
+          6570
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            "CAPITAL ONE FINANCIAL CORPORATION",
+            9923
+          ],
+          [
+            "CITIBANK, N.A.",
+            8620
+          ],
+          [
+            "EQUIFAX, INC.",
+            8358
+          ],
+          [
+            "TRANSUNION INTERMEDIATE HOLDINGS, INC.",
+            6600
+          ],
+          [
+            "SYNCHRONY FINANCIAL",
+            6570
+          ]
+        ],
+        "verified_sql": "SELECT company, COUNT(*) AS complaint_count FROM analytics.complaint_facts WHERE company IS NOT NULL GROUP BY company ORDER BY complaint_count DESC, company LIMIT 5",
+        "provenance": "Computed independently from raw CSV using pandas; not copied from generated SQL. Rebuild/review expected answers when the dataset scope changes."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "fees_exact_count",
+      "question": "How many July 2025 credit-card complaints have the exact Issue 'Fees or interest'?",
+      "expected_rows": [
+        [
+          664
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": null,
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "fees_august_count_and_examples",
+      "question": "How many August 2025 credit-card complaints have Issue 'Fees or interest', and what experiences do their narratives describe?",
+      "expected_rows": [
+        [
+          620
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": null,
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "company_august_count",
+      "question": "How many credit-card complaints about JPMORGAN CHASE & CO. arrived in August 2025?",
+      "expected_rows": [
+        [
+          488
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": null,
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "july_count",
+      "question": "How many credit-card complaints arrived in July 2025?",
+      "expected_rows": [
+        [
+          8105
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            8105
+          ]
+        ],
+        "verified_sql": "SELECT COUNT(*) AS complaint_count FROM analytics.complaint_facts WHERE product='Credit card' AND received_date >= DATE '2025-07-01' AND received_date < DATE '2025-08-01'",
+        "provenance": "Computed independently from raw CSV using pandas; not copied from generated SQL. Rebuild/review expected answers when the dataset scope changes."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "august_count",
+      "question": "How many credit-card complaints arrived in August 2025?",
+      "expected_rows": [
+        [
+          7919
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            7919
+          ]
+        ],
+        "provenance": "August row of the existing independently CSV-derived all_months reference."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "year_count",
+      "question": "How many credit-card complaints arrived from January 1 through December 31, 2025?",
+      "expected_rows": [
+        [
+          89978
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            89978
+          ]
+        ],
+        "verified_sql": "SELECT COUNT(*) AS complaint_count FROM analytics.complaint_facts",
+        "provenance": "Computed independently from raw CSV using pandas; not copied from generated SQL. Rebuild/review expected answers when the dataset scope changes."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "monthly_growth",
+      "question": "What was the percentage change in the total credit-card complaint count from July to August 2025?",
+      "expected_rows": [
+        [
+          -2.29487970388649
+        ]
+      ],
+      "absolute_tolerance": 0.005,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            -2.2949
+          ]
+        ],
+        "verified_sql": "SELECT growth_pct FROM analytics.monthly_metrics WHERE product='Credit card' AND month=DATE '2025-08-01'",
+        "provenance": "Computed independently from raw CSV using pandas; not copied from generated SQL. Rebuild/review expected answers when the dataset scope changes."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "all_months",
+      "question": "Give credit-card complaint counts for every month in 2025, ordered by month.",
+      "expected_rows": [
+        [
+          "2025-01-01",
+          9073
+        ],
+        [
+          "2025-02-01",
+          6213
+        ],
+        [
+          "2025-03-01",
+          6255
+        ],
+        [
+          "2025-04-01",
+          6897
+        ],
+        [
+          "2025-05-01",
+          7515
+        ],
+        [
+          "2025-06-01",
+          7364
+        ],
+        [
+          "2025-07-01",
+          8105
+        ],
+        [
+          "2025-08-01",
+          7919
+        ],
+        [
+          "2025-09-01",
+          8504
+        ],
+        [
+          "2025-10-01",
+          7413
+        ],
+        [
+          "2025-11-01",
+          6861
+        ],
+        [
+          "2025-12-01",
+          7859
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            "2025-01-01",
+            9073
+          ],
+          [
+            "2025-02-01",
+            6213
+          ],
+          [
+            "2025-03-01",
+            6255
+          ],
+          [
+            "2025-04-01",
+            6897
+          ],
+          [
+            "2025-05-01",
+            7515
+          ],
+          [
+            "2025-06-01",
+            7364
+          ],
+          [
+            "2025-07-01",
+            8105
+          ],
+          [
+            "2025-08-01",
+            7919
+          ],
+          [
+            "2025-09-01",
+            8504
+          ],
+          [
+            "2025-10-01",
+            7413
+          ],
+          [
+            "2025-11-01",
+            6861
+          ],
+          [
+            "2025-12-01",
+            7859
+          ]
+        ],
+        "verified_sql": "SELECT month, complaint_count FROM analytics.monthly_metrics WHERE product='Credit card' ORDER BY month",
+        "provenance": "Computed independently from raw CSV using pandas; not copied from generated SQL. Rebuild/review expected answers when the dataset scope changes."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "july_count_and_examples",
+      "question": "How many credit-card complaints arrived in July 2025, and what difficulties do consumers describe in those complaints?",
+      "expected_rows": [
+        [
+          8105
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": null,
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "chase_august_count_and_examples",
+      "question": "How many August 2025 credit-card complaints concern JPMORGAN CHASE & CO., and what difficulties do consumers describe in them?",
+      "expected_rows": [
+        [
+          488
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": null,
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "year_trend_and_examples",
+      "question": "Show monthly credit-card complaint counts for 2025 and examples of difficulties from narratives in the same full-year scope.",
+      "expected_rows": [
+        [
+          "2025-01-01",
+          9073
+        ],
+        [
+          "2025-02-01",
+          6213
+        ],
+        [
+          "2025-03-01",
+          6255
+        ],
+        [
+          "2025-04-01",
+          6897
+        ],
+        [
+          "2025-05-01",
+          7515
+        ],
+        [
+          "2025-06-01",
+          7364
+        ],
+        [
+          "2025-07-01",
+          8105
+        ],
+        [
+          "2025-08-01",
+          7919
+        ],
+        [
+          "2025-09-01",
+          8504
+        ],
+        [
+          "2025-10-01",
+          7413
+        ],
+        [
+          "2025-11-01",
+          6861
+        ],
+        [
+          "2025-12-01",
+          7859
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "raw_CSV_scan_cross_checked_with_in_memory_SQLite",
+      "prior_reference": null,
+      "status": "independent_oracle_prepared_not_an_application_score"
+    },
+    {
+      "id": "narrative_coverage",
+      "question": "How many 2025 credit-card complaints have eligible narratives?",
+      "expected_rows": [
+        [
+          41516
+        ]
+      ],
+      "absolute_tolerance": 0,
+      "provenance": "existing_independent_eligible_narrative_reference",
+      "prior_reference": {
+        "expected_rows": [
+          [
+            41516
+          ]
+        ],
+        "verified_sql": "SELECT COUNT(*) AS narrative_count FROM analytics.complaint_facts WHERE has_narrative",
+        "provenance": "Computed independently from raw CSV using pandas; not copied from generated SQL. Rebuild/review expected answers when the dataset scope changes."
+      },
+      "status": "independent_oracle_prepared_not_an_application_score"
+    }
+  ],
+  "company_policy": {
+    "null_and_blank_names": "excluded",
+    "order": "count DESC, trimmed company ASC (binary)",
+    "ties_at_cutoff": "exactly five; use company name to break ties",
+    "observed_missing_names": 0
+  },
+  "comparison_policy": "Compare ordered numeric results independently; inspect SQL conditions and displayed answer separately. Unknown result layouts require review, never automatic pass."
+}

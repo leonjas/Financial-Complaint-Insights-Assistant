@@ -347,6 +347,8 @@ def test_routing_guidance_and_capabilities_reach_initial_and_followup_requests()
         assert 'read matched_narrative_total' in system
         assert 'ensure it supports every requested filter' in system
         assert 'Do not call an all-company count first' in system
+        assert 'analyze_complaints with empty group_by and retrieve_complaint_narratives' in system
+        assert 'Pass Chase directly as a company filter' in system
         tools = {t['function']['name']: t['function'] for t in request['tools']}
         assert 'eligible-narrative counts using has_narrative' in tools['query_complaints']['description']
         assert 'matched_narrative_total' in tools['analyze_complaints']['description']
@@ -475,3 +477,196 @@ def test_unresolved_sql_after_rag_is_not_silently_accepted(last_tool, status):
     assert executed == selections
     assert 'quantitative result was not established' in output['final_answer']
     assert 'There are zero' not in output['final_answer']
+
+
+@pytest.mark.parametrize('question,answer', [
+    ('What happened after the consumer cancelled a membership?',
+     'A consumer reported charges after cancelling (#1111111).'),
+    ('What account-access difficulties do consumers describe?',
+     'A consumer reported a suspended account (#1111111); another could not obtain a usable card (#2222222).'),
+    ('What happened when temporary credit was reversed?',
+     'The retrieved evidence describes a billing dispute (#1111111), but does not establish a temporary-credit reversal.'),
+])
+def test_generation_contract_preserves_focused_broad_and_insufficient_evidence_answers(question,answer):
+    from llm import NARRATIVE_EVIDENCE_INSTRUCTIONS
+    scope = routing_scope()
+    evidence = routing_rag_result(scope)
+    evidence['rows'].append({'complaint_id':'2222222','citable':True,'excerpt':'The card was sent to the wrong address.'})
+    output, requests, executed = scripted_routing_turn(question,
+        [('retrieve_complaint_narratives', {'question':question, **scope})],
+        {'retrieve_complaint_narratives':evidence}, answer)
+    assert len(executed)==1 and output['final_answer']==answer and not output['validation_errors']
+    system = requests[-1]['messages'][0]['content']
+    assert NARRATIVE_EVIDENCE_INSTRUCTIONS in system
+    assert 'defining conditions' in system and 'sequence of events' in system
+    assert 'Do not invent additional requirements' in system
+    assert 'different substantively relevant experiences' in system
+    assert 'Split a finding when its claims have different sources' in system
+    assert '2-4 numbered themes' not in system
+
+
+def test_direct_rag_shares_evidence_use_instructions_without_extra_model_stage():
+    from llm import NARRATIVE_EVIDENCE_INSTRUCTIONS
+    client = LLMClient.__new__(LLMClient); client.answer_model = 'fixture'
+    requests = []
+    def create(**kwargs):
+        requests.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='A reported fee [1].'))], usage=None)
+    client.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    evidence = [{'complaint_id':'1111111', 'excerpt':'A fee was charged.'}]
+    result = client.answer_with_evidence('What fees were reported?', evidence)
+    assert len(requests)==1 and result['answer']=='A reported fee [1].'
+    assert NARRATIVE_EVIDENCE_INSTRUCTIONS in requests[0]['messages'][0]['content']
+    assert 'A fee was charged.' in requests[0]['messages'][1]['content']
+
+
+@pytest.mark.parametrize('products,start,end,question', [
+    (['Credit card'],'2025-01-01','2025-12-31','Do you have mortgage complaints from 2024?'),
+    (['Mortgage'],'2026-01-01','2026-06-30','Do you have credit-card complaints from 2025?'),
+    (['Credit card','Mortgage'],'2024-01-01','2025-12-31','Do you have mortgage complaints from 2024?'),
+])
+def test_availability_contract_uses_current_coverage_without_tool_dispatch(products,start,end,question):
+    # Scripted responses verify orchestration and dynamic instructions, not live semantic accuracy.
+    a = agent(); a.data_scope.update(products=products,start_date=start,end_date=end)
+    a.tool_registry = {}
+    requests = []
+    reply = 'Available products: '+', '.join(products)+'. Dates: '+start+' to '+end+'.'
+    def create(**kwargs):
+        requests.append(copy.deepcopy(kwargs))
+        return SimpleNamespace(choices=[SimpleNamespace(message=Message(content=reply))],usage=None)
+    a.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    result = a.ask(question)
+    assert len(requests)==1 and result['tool_calls']==[] and result['final_answer']==reply
+    system = requests[0]['messages'][0]['content']
+    assert start in system and end in system and ', '.join(products) in system
+    assert 'complete configured dataset coverage' in system
+    assert 'answer directly from this coverage without SQL or retrieval' in system
+    assert 'Do not claim access to the broader CFPB database' in system
+
+
+# The responses below are scripted: these tests establish correction orchestration,
+# not whether a live model can infer relevance or support from a source.
+def citation_repair_agent(repair_reply, *, raw='The consumer reported a $35 fee.',
+                          evidence=None, sql=None):
+    a=agent(); a.model='gpt-5.4-mini-2026-03-17'
+    scope=routing_scope()
+    evidence=copy.deepcopy(evidence if evidence is not None else routing_rag_result(scope))
+    evidence['rows'][0]['excerpt']='The consumer reported a $35 fee on August 12 after waiting thirty days.'
+    replies=[]
+    if sql is not None:
+        replies.append(Message('query_complaints',{'question':'Count the scoped complaints.'}))
+    replies += [Message('retrieve_complaint_narratives',{'question':'Describe reported fees.',**scope}),
+                Message(content=raw), repair_reply]
+    replies=iter(replies); requests=[]; options=[]; executed=[]
+    def create(**kwargs):
+        requests.append(copy.deepcopy(kwargs))
+        reply=next(replies)
+        if isinstance(reply,BaseException):raise reply
+        return SimpleNamespace(choices=[SimpleNamespace(message=reply)],
+                               usage=SimpleNamespace(prompt_tokens=20,completion_tokens=10,total_tokens=30))
+    def with_options(**kwargs):
+        options.append(kwargs);return a.client
+    def retrieve(**kwargs):
+        executed.append(kwargs);return copy.deepcopy(evidence)
+    a.client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)),with_options=with_options)
+    a.tool_registry={'retrieve_complaint_narratives':retrieve}
+    if sql is not None:a.tool_registry['query_complaints']=lambda **kwargs:copy.deepcopy(sql)
+    return a,requests,options,executed
+
+
+@pytest.mark.parametrize('combined',[False,True])
+def test_missing_citation_gets_one_correction_using_unchanged_supplied_evidence(combined):
+    corrected='A consumer reported a $35 fee on August 12 after waiting thirty days.\nSupporting complaints: #1111111'
+    sql=routing_sql_result(routing_scope(),'query_complaints') if combined else None
+    a,requests,options,executed=citation_repair_agent(Message(content=corrected),sql=sql)
+    result=a.ask('How many scoped complaints and what fees were reported?' if combined else 'What fees were reported?')
+    assert len(requests)==(4 if combined else 3) and len(executed)==1
+    assert options==[{'max_retries':0}]
+    assert result['raw_model_answer']=='The consumer reported a $35 fee.'
+    assert result['citation_repair']=={'status':'succeeded','answer':corrected,'validation_errors':[]}
+    assert corrected in result['final_answer'] and not result['validation_errors']
+    if combined:assert '**3**' in result['final_answer']
+    correction=requests[-1]
+    assert correction['tool_choice']=='none' and correction['model']==a.model
+    assert correction['temperature']==.1 and correction['reasoning_effort']=='none'
+    # Same history/question/tools/evidence, followed by the raw draft and repair instruction.
+    assert correction['messages'][:-2]==requests[-2]['messages']
+    assert correction['messages'][-2]['content']==result['raw_model_answer']
+    instruction=correction['messages'][-1]['content']
+    assert 'draft is not evidence' in instruction
+    assert 'Do not attach an ID merely because it was retrieved' in instruction
+    assert 'Remove or revise unsupported claims' in instruction
+    assert 'acknowledge insufficient evidence' in instruction
+    assert result['usage']==dict(prompt_tokens=len(requests)*20,completion_tokens=len(requests)*10,total_tokens=len(requests)*30)
+
+
+@pytest.mark.parametrize('reply', [Message(content='Still no citations.'), Message(content=''),
+    Message(content='A fee (#9999999).'), Message(content='Supporting complaints: [1111111]'),
+    Message(content='The evidence is insufficient to establish the requested experience.'),
+    Message('retrieve_complaint_narratives',{'question':'Try again'}), RuntimeError('private error text')])
+def test_failed_correction_keeps_fallback_and_never_retries_or_dispatches_tools(reply):
+    a,requests,options,executed=citation_repair_agent(reply)
+    result=a.ask('What fees were reported?')
+    assert len(requests)==3 and len(executed)==1 and options==[{'max_retries':0}]
+    assert result['citation_repair']['status']=='failed' and result['validation_errors']
+    assert 'could not verify' in result['final_answer'] and 'private error text' not in str(result)
+    assert result['raw_model_answer']=='The consumer reported a $35 fee.'
+
+
+@pytest.mark.parametrize('reason', ['valid','invalid','scope','retrieval_error','non_citable','sql_error','empty'])
+def test_correction_is_not_a_bypass_for_other_failures_or_valid_answers(reason):
+    evidence=routing_rag_result(routing_scope()); sql=None
+    raw='The consumer reported a fee.'
+    if reason=='valid':raw+=' [1111111]'
+    if reason=='invalid':raw+=' [9999999]'
+    if reason=='scope':sql=routing_sql_result(routing_scope('Other Bank'),'query_complaints')
+    if reason=='retrieval_error':evidence.update(status='error',error='Unavailable')
+    if reason=='non_citable':evidence['rows'][0]['citable']=False
+    if reason=='sql_error':sql={'status':'error','error':'Unavailable'}
+    if reason=='empty':raw=''
+    a,requests,options,executed=citation_repair_agent(Message(content='Must not be used'),raw=raw,evidence=evidence,sql=sql)
+    result=a.ask('Describe the scoped experience.')
+    assert result['citation_repair'] is None and options==[]
+    assert len(requests)==(3 if sql is not None else 2)
+    if reason=='valid':assert result['final_answer']==raw
+    else:assert result['final_answer']!=raw
+
+
+def test_citation_correction_does_not_swallow_request_guard_stop():
+    from evaluation.request_guard import RequestGuardStopped
+    a,requests,options,executed=citation_repair_agent(RequestGuardStopped('budget reached'))
+    with pytest.raises(RequestGuardStopped):a.ask('Describe fees.')
+    assert len(requests)==3 and len(executed)==1
+
+
+@pytest.mark.parametrize('answer,valid', [('A fee [1].',True), ('A fee [1111111].',True),
+    ('A fee #1111111.',True), ('A fee [1], [1111111].',True),
+    ('A fee [2], [1111111].',False), ('A fee [1111111, 9999999].',False)])
+def test_direct_rag_keeps_list_positions_distinct_from_source_id_brackets(monkeypatch,answer,valid):
+    rag=ComplaintRAG.__new__(ComplaintRAG);rag.top_k=5
+    row=SimpleNamespace(complaint_id='1111111',date_received='2025-08-01',company='Bank',product='Credit card',
+        issue='Fees',sub_issue='',excerpt='A fee dispute.',excerpt_start=0,excerpt_end=14,citable=True,
+        narrative='A fee dispute.',score=1,distance=0)
+    monkeypatch.setattr(rag,'search',lambda *args,**kwargs:([row],[]))
+    rag.llm=SimpleNamespace(answer_with_evidence=lambda **kwargs:{'answer':answer,'usage':{}})
+    result=rag.answer_question('Explain the fee dispute')
+    assert (result['validation_error'] is None)==valid
+
+
+def test_assembled_generation_contract_has_no_competing_theme_or_length_target():
+    scope=routing_scope()
+    _,requests,_=scripted_routing_turn('Describe what happened after cancellation.',
+        [('retrieve_complaint_narratives',{'question':'After cancellation',**scope})],
+        {'retrieve_complaint_narratives':routing_rag_result(scope)},'A reported delay (#1111111).')
+    for request in requests:
+        system=request['messages'][0]['content']
+        assert 'One qualifying complaint is sufficient' in system
+        assert 'Preserve negation' in system and 'requested or promised action from a completed action' in system
+        assert 'different substantively relevant experiences' in system
+        assert 'no theme list or minimum length is required' in system
+        assert '120-180' not in system and 'Merge overlapping themes' not in system
+        assert 'preferred citation format' in system
+        assert 'A date range is a filter, not a request for a time series' in system
+        specs={t['function']['name']:t['function'] for t in request['tools']}
+        assert 'single total' in specs['get_complaint_count']['description']
+        assert 'requested time trends' in specs['get_complaint_trend']['description']

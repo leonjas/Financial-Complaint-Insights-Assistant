@@ -392,6 +392,10 @@ class SQLExecutor:
 
     def execute(self, query):
         validated = validate_sql(query)
+        limit = sqlglot.parse_one(validated, read='postgres').args.get('limit')
+        literal = limit.expression if isinstance(limit, exp.Limit) else None
+        query_limit = (int(literal.this) if isinstance(literal, exp.Literal)
+                       and not literal.is_string and str(literal.this).isdigit() else None)
         with self.connect() as conn:
             role = conn.execute('SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
             if not role or any(role):
@@ -413,5 +417,5 @@ class SQLExecutor:
             revision = conn.execute("SELECT revision FROM analytics.dataset_info").fetchone()[0]
         return {'status':'ok','sql':validated,'columns':columns,'dataset_revision':revision,
                 'rows':[{key:json_value(value) for key,value in zip(columns,row)} for row in rows[:self.row_limit]],
-                'truncated':len(rows)>self.row_limit, 'row_limit':self.row_limit,
+                'truncated':len(rows)>self.row_limit, 'row_limit':self.row_limit, 'query_limit':query_limit,
                 'execution_mode':'restricted PostgreSQL role; read-only transaction'}

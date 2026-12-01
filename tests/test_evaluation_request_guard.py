@@ -155,13 +155,14 @@ def test_async_requests_fail_closed():
 
 def test_guard_failure_is_recorded_without_false_no_tool_success():
     from evaluation.schema import load_dataset
-    from evaluation.tool_calling_eval import evaluate_case
+    from evaluation.tool_calling.run import evaluate_case
     case = next(c for c in load_dataset().cases if c.id == 'outside_product_and_year')
     def ask(*args, **kwargs):
         raise RequestGuardStopped('fixture limit')
-    result = asyncio.run(evaluate_case(case,ask))
-    assert not result['passed'] and result['score'] == 0
-    assert result['execution_error']['exception_type'] == 'RequestGuardStopped'
+    result = evaluate_case(case,ask)
+    assert result['tool_selection']['status'] == 'unavailable'
+    assert result['structured_arguments']['score'] is None
+    assert result['trace']['execution_error']['exception_type'] == 'RequestGuardStopped'
 
 
 def test_mini_mixed_models_pricing_and_latency():

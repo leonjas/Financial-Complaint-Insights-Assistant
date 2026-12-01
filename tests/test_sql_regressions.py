@@ -39,7 +39,7 @@ def test_all_tools_use_current_dates_and_refresh_after_data_changes(tmp_path, pg
     assert tools.get_complaint_count_by_issue(**args, issue='Billing disputes', sub_issue='Refund')['count'] == 1
     assert sum(r['complaint_count'] for r in tools.get_issue_distribution(**args)['rows']) == 6
     assert len(tools.list_issue_subissue_values(**args)['rows']) == 6
-    assert tools.get_complaint_trend(**args, frequency='month')['rows'] == [{'bucket':'2026-01', 'complaint_count':6}]
+    assert tools.get_complaint_trend(**args, frequency='month')['rows'] == [{'bucket':'2026-01', 'complaint_count':6, 'count_change':None, 'percentage_change':None}]
     outside = tools.get_complaint_count('Credit card', '2025-01-01', '2027-01-01')
     assert 'error' in outside and 'count' not in outside
     assert outside['available_coverage'] == '2026-01-01 to 2026-01-31'

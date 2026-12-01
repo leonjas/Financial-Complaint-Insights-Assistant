@@ -1,15 +1,15 @@
-"""Deterministic evaluator tests, never a live application-quality evaluation."""
-import asyncio
+"""Offline regressions for the two narrowly scoped tool-use metrics."""
 import copy
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
-from evaluation.schema import Case, Dataset, canonical_call, load_dataset
-from evaluation.tool_calling_eval import (SelectionTrace, evaluate_case, execution_plan, main,
-    score_case, select_cases, summarize, to_ragas_messages)
+from evaluation.schema import Case, Dataset, DEFAULT_DATASET, load_dataset
+from evaluation.tool_calling.run import (SelectionTrace, evaluate_case, execution_plan, main,
+    score_case, select_cases, summarize)
 from test_application_safeguards import agent
 from test_flexible_analytics import Message
 
@@ -35,21 +35,27 @@ def case(calls=None, category='sql_only', **kwargs):
         reference_rationale='Independent deterministic fixture; not an application score.', **kwargs)
 
 
-def grade(ref, calls):
-    return asyncio.run(score_case(ref, calls))
+def reference(case_id):
+    return next(c for c in load_dataset().cases if c.id == case_id)
 
 
-def test_shared_dataset_is_valid_and_future_fields_are_reserved():
+def assert_pass(result):
+    assert result['tool_selection']['status'] == 'pass'
+    assert result['structured_arguments']['status'] == 'pass'
+
+
+def test_shared_reference_snapshot_and_exclusions_remain_unchanged():
     dataset = load_dataset()
-    assert len(dataset.cases) == 26
-    assert len(select_cases(dataset)) == 22
-    assert {c.category for c in dataset.cases} == {'sql_only', 'rag_only', 'combined', 'clarification_unsupported'}
-    assert all(hasattr(c, field) for c in dataset.cases for field in ('expected_sql_result','reference_context_ids','reference_answer'))
+    assert hashlib.sha256(DEFAULT_DATASET.read_bytes()).hexdigest() == '125cffe20471f1a948c934bb930abbd8011c205e404298d0c2f61feede005620'
+    assert len(dataset.cases) == 26 and len(select_cases(dataset)) == 22
+    assert {c.id for c in dataset.cases if c.review_status == 'manual_review'} == {
+        'category_discovery_then_examples','missing_comparison_periods',
+        'ambiguous_improvement','missing_customer_denominator'}
     assert all(c.reference_answer is None for c in dataset.cases)
 
 
 @pytest.mark.parametrize('change', ['duplicate', 'unknown_tool', 'bad_argument', 'bad_date', 'unknown_category', 'unknown_field'])
-def test_dataset_rejects_bad_references(change):
+def test_invalid_references_are_rejected(change):
     data = load_dataset().model_dump()
     if change == 'duplicate': data['cases'][1]['id'] = data['cases'][0]['id']
     if change == 'unknown_tool': data['cases'][0]['expected_tool_calls'][0]['name'] = 'imagined_sql'
@@ -60,396 +66,210 @@ def test_dataset_rejects_bad_references(change):
     with pytest.raises(ValidationError): Dataset.model_validate(data)
 
 
-def test_messages_use_actual_names_and_arguments():
-    messages = to_ragas_messages('Original user question', [call()])
-    assert messages[0].content == 'Original user question'
-    assert messages[1].tool_calls[0].name == 'get_complaint_count'
-    assert messages[1].tool_calls[0].args == call()['arguments']
-    assert len(to_ragas_messages('No-tool question', [])) == 1
+def approved_plans():
+    return [(c.id, plan) for c in select_cases(load_dataset()) for plan in
+            [c.expected_tool_calls] + [a.calls for a in c.accepted_alternatives] if plan]
 
 
-def test_sql_only_and_rag_only_score_one():
-    assert grade(case(), [call()])['passed']
-    rag = call('retrieve_complaint_narratives', question='Describe complaints', company='CITIBANK, N.A.')
-    assert grade(case([rag], category='rag_only'), [rag])['score'] == 1
+@pytest.mark.parametrize('case_id,plan', approved_plans())
+def test_current_primary_and_alternative_plans_pass(case_id, plan):
+    ref = reference(case_id)
+    calls = [c.model_dump() for c in plan]
+    assert_pass(score_case(ref, calls))
+    if ref.order == 'flexible':
+        assert_pass(score_case(ref, list(reversed(calls))))
 
 
-@pytest.mark.parametrize('strict,passed', [(False,True),(True,False)])
-def test_combined_independent_order_and_dependency_order(strict, passed):
-    calls = [call(), call('retrieve_complaint_narratives',question='Describe complaints')]
-    result = grade(case(calls,category='combined',order='strict' if strict else 'flexible'), list(reversed(calls)))
-    assert result['passed'] is passed
-    if strict: assert any(d['kind'] == 'wrong_order' for d in result['failure_details'])
-
-
-def test_same_tool_repeated_calls_preserve_order_policy_and_multiplicity():
-    first = call('query_complaints', question='Count July complaints')
-    second = call('query_complaints', question='Count August complaints')
-    assert grade(case([first,second],order='flexible'), [second,first])['passed']
-    assert not grade(case([first,second],order='strict'), [second,first])['passed']
-    assert not grade(case([first,second]), [first,first])['passed']
-
-
-@pytest.mark.parametrize('actual,kind', [
-    ([], 'missing_call'),
-    ([call(),call()], 'unexpected_call'),
-    ([call('query_complaints',question='Different computation')], 'wrong_tool_selection'),
-])
-def test_missing_extra_and_wrong_tools_are_diagnosed(actual, kind):
-    result = grade(case(), actual)
-    assert result['score'] == 0 and not result['passed']
-    assert any(d['kind'] == kind for d in result['failure_details'])
-
-
-def test_incorrect_dates_are_not_equivalent_arguments():
-    actual = call()
-    actual['arguments']['end_date'] = '2025-08-31'
-    result = grade(case(), [actual])
-    assert 0 < result['score'] < 1 and not result['passed']
-    assert 'end_date' in result['failure_details'][0]['differences']
-
-
-def test_unexpected_argument_does_not_silently_pass_ragas_reference_key_comparison():
-    actual = call()
-    actual['arguments']['company'] = 'An unintended company filter'
-    result = grade(case(), [actual])
-    assert result['score'] == 0 and not result['passed']
-    assert result['failure_details'][0]['kind'] == 'invalid_tool_call'
-
-
-def test_defaults_case_and_or_filter_order_are_normalized_but_not_group_order():
-    first = call('analyze_complaints',start_date='2025-07-01',end_date='2025-07-31',
-                 filters={'company':['Bank B','Bank A']},group_by=['company','issue'])
-    second = copy.deepcopy(first)
-    second['arguments'].update(order_by='count_desc',limit=20)
-    second['arguments']['filters'] = {'company':[' bank a ','BANK B','Bank A']}
-    assert grade(case([first]), [second])['passed']
-    second['arguments']['group_by'].reverse()
-    assert not grade(case([first]), [second])['passed']
-    assert canonical_call(call('retrieve_complaint_narratives',question='A question')) == canonical_call(
-        call('retrieve_complaint_narratives',question='A question',top_k=5,company='',product='',issue='',sub_issue='',start_date='',end_date=''))
-
-
-def test_free_text_paraphrases_are_flagged_not_guessed_equivalent():
-    ref = case([call('query_complaints',question='Count July credit-card complaints')])
-    result = grade(ref,[call('query_complaints',question='How many credit-card complaints were in July?')])
-    assert not result['passed'] and result['manual_review_required']
-    assert result['free_text_only_mismatch']
-    assert grade(ref,[call('query_complaints',question=' COUNT   JULY CREDIT-CARD COMPLAINTS ')])['passed']
-
-
-def test_paraphrase_with_wrong_filter_is_not_only_a_free_text_review():
-    ref = call('retrieve_complaint_narratives',question='Describe July problems',
-               start_date='2025-07-01',end_date='2025-07-31',company='CITIBANK, N.A.')
-    actual = copy.deepcopy(ref)
-    actual['arguments'].update(question='Summarize July problems',company='Wrong bank')
-    result = grade(case([ref],category='rag_only'),[actual])
-    assert result['manual_review_required'] and not result['free_text_only_mismatch']
-    assert not result['passed']
-
-
-def test_independent_alternative_plan_can_match():
-    ref = case(accepted_alternatives=[{'reason':'Approved equivalent route', 'calls':[call('query_complaints',question='Count July complaints')]}])
-    result = grade(ref,[call('query_complaints',question='Count July complaints')])
-    assert result['passed'] and result['matched_reference_plan'] == 1
-
-
-@pytest.mark.parametrize('actual,score', [([],1),([call()],0)])
-def test_no_tool_assertion_is_explicit(actual, score):
-    result = grade(case([],category='clarification_unsupported'),actual)
-    assert result['score'] == score
-    assert result['scoring_method'] == 'deterministic_no_tool_assertion'
-
-
-def test_capture_preserves_bad_json_and_multiple_selected_calls():
-    trace = SelectionTrace()
-    msg = Message('get_complaint_count', call()['arguments'])
-    trace.observe(msg)
-    msg.tool_calls[0].function.arguments = 'invalid json'
-    trace.observe(msg)
-    assert trace.calls[0]['arguments'] == call()['arguments']
-    assert trace.calls[1]['capture_error'] == 'invalid_argument_json'
-    assert not grade(case(),trace.calls)['passed']
-
-
-def fixture_agent(messages):
-    a = agent()
-    sequence = iter(messages)
-    def create(**kwargs):
-        message = next(sequence)
-        if isinstance(message, Exception): raise message
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
-    a.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    a.tool_registry = {'get_complaint_count': lambda **kwargs: {'count':3}}
-    return a
-
-
-def test_real_application_workflow_exposes_selections_without_changing_dispatch():
-    a = fixture_agent([Message('get_complaint_count', call()['arguments']), Message(content='Three complaints.')])
-    result = asyncio.run(evaluate_case(case(), a.ask))
-    assert result['passed'] and result['actual_tool_calls'][0]['arguments'] == call()['arguments']
-    assert 'Verified complaint total: **3**.' in result['final_answer']
-    assert result['raw_model_answer'] == 'Three complaints.'
-
-
-def test_trace_preserves_raw_model_error_separately_from_displayed_statistics():
-    a = fixture_agent([Message('get_complaint_count', call()['arguments']), Message(content='There were 9,378 complaints.')])
-    result = asyncio.run(evaluate_case(case(), a.ask))
-    assert result['raw_model_answer'] == 'There were 9,378 complaints.'
-    assert 'Verified complaint total: **3**.' in result['final_answer']
-    assert '9,378' not in result['final_answer'] and result['ragas_score'] == 1
-
-
-def test_failed_turn_does_not_invent_a_raw_final_answer():
-    a = fixture_agent([Message('get_complaint_count', call()['arguments']), TimeoutError('fixture')])
-    result = asyncio.run(evaluate_case(case(), a.ask))
-    assert result['raw_model_answer'] is None and result['final_answer'] is None
-    assert result['actual_tool_calls'] and result['execution_error']
-
-
-def test_late_request_failure_preserves_prior_selections_and_counts_as_zero():
-    a = fixture_agent([Message('get_complaint_count', call()['arguments']), TimeoutError('fake timeout')])
-    result = asyncio.run(evaluate_case(case(), a.ask))
-    assert len(result['actual_tool_calls']) == 1 and result['ragas_score'] == 1
-    assert result['score'] == 0 and not result['passed']
-    assert result['execution_error']['exception_type'] == 'TimeoutError'
-    assert summarize([result],1)['mean_tool_call_accuracy'] == 0
-
-
-def test_first_request_failure_cannot_pass_a_no_tool_case():
-    def fail(*args,**kwargs): raise RuntimeError('fake error')
-    result = asyncio.run(evaluate_case(case([],category='clarification_unsupported'), fail))
-    assert result['score'] == 0 and not result['passed']
-
-
-def test_tool_execution_error_is_reported_separately():
-    a = fixture_agent([Message('get_complaint_count', call()['arguments']),Message(content='Unavailable.')])
-    a.tool_registry['get_complaint_count'] = lambda **kwargs: {'status':'error','error':'Test database unavailable'}
-    result = asyncio.run(evaluate_case(case(),a.ask))
-    assert result['ragas_score'] == 1 and result['score'] == 0
-    assert summarize([result],1)['execution_errors'] == 1
-
-
-def test_default_plan_has_no_scores_and_makes_no_live_requests(tmp_path, monkeypatch):
-    monkeypatch.setenv('OPENAI_CHAT_MODEL','gpt-4o-mini')
-    monkeypatch.setenv('OPENAI_SQL_MODEL','gpt-4o-mini')
-    monkeypatch.setenv('OPENAI_EMBEDDING_MODEL','text-embedding-3-small')
-    path = tmp_path/'plan.json'
-    assert main(['--limit','2','--output',str(path)]) == 0
-    report = json.loads(path.read_text())
-    assert report['mode'] == 'plan_only' and report['case_count'] == 2
-    assert report['judge_requests'] == 0 and 'score' not in report
-    assert report['estimated_usd'] is not None
-
-
-def test_live_requires_explicit_approval_before_any_app_request():
-    with pytest.raises(SystemExit) as exc: main(['--live','--limit','1'])
-    assert exc.value.code == 2
-
-
-def test_manual_and_unknown_cases_cannot_be_silently_selected():
-    dataset = load_dataset()
-    with pytest.raises(ValueError): select_cases(dataset,['missing_comparison_periods'])
-    with pytest.raises(ValueError): select_cases(dataset,['unknown'])
-    assert len(select_cases(dataset,include_manual=True)) == 26
-
-
-def test_unknown_model_cost_is_not_guessed(monkeypatch):
-    dataset = load_dataset()
-    monkeypatch.setenv('OPENAI_SQL_MODEL','unknown-model')
-    assert execution_plan(dataset,select_cases(dataset,limit=1))['estimated_usd'] is None
-
-
-def growth_case_and_counts():
-    reference = next(c for c in load_dataset().cases if c.id == 'monthly_growth')
-    # Independent period/contract fixtures, not loaded from a model's live output.
-    calls = [call('get_complaint_count', product='Credit card',
-                  start_date='2025-07-01', end_date='2025-07-31'),
-             call('get_complaint_count', product='Credit card',
-                  start_date='2025-08-01', end_date='2025-08-31')]
-    return reference, calls
-
-
-def test_reviewed_growth_policy_accepts_both_routes_and_independent_count_order():
-    reference, calls = growth_case_and_counts()
-    assert load_dataset().dataset_id == 'credit-card-2025-shared-v3'
-    assert grade(reference, [c.model_dump() for c in reference.expected_tool_calls])['passed']
-    assert grade(reference, calls)['passed']
-    assert grade(reference, list(reversed(calls)))['passed']
-
-
-@pytest.mark.parametrize('change', ['missing', 'duplicate', 'extra', 'product', 'start_date', 'end_date'])
-def test_reviewed_growth_policy_does_not_accept_incomplete_or_wrong_counts(change):
-    reference, calls = growth_case_and_counts()
+@pytest.mark.parametrize('case_id,plan', approved_plans())
+@pytest.mark.parametrize('change', ['missing', 'extra'])
+def test_required_call_multiplicity_is_enforced(case_id, plan, change):
+    calls = [c.model_dump() for c in plan]
     if change == 'missing': calls.pop()
-    elif change == 'duplicate': calls[1] = copy.deepcopy(calls[0])
-    elif change == 'extra': calls.append(copy.deepcopy(calls[0]))
-    else:
-        calls[1]['arguments'][change] = {
-            'product':'Mortgage', 'start_date':'2025-07-01', 'end_date':'2025-08-30'}[change]
-    assert not grade(reference, calls)['passed']
-
-
-def test_accepted_growth_calls_with_tool_failure_do_not_pass_execution_guard():
-    reference, calls = growth_case_and_counts()
-    message = Message(calls[0]['name'], calls[0]['arguments'])
-    message.tool_calls.extend(Message(calls[1]['name'], calls[1]['arguments']).tool_calls)
-    a = fixture_agent([message, Message(content='One count is unavailable.')])
-    a.tool_registry['get_complaint_count'] = lambda **args: (
-        {'count': 10} if args['start_date'] == '2025-07-01' else
-        {'status':'error', 'error':'Fixture count unavailable'})
-    result = asyncio.run(evaluate_case(reference, a.ask))
-    assert result['ragas_score'] == 1
-    assert result['selection_score_before_execution_error'] == 1
-    assert not result['passed'] and result['score'] == 0
-    assert result['tool_execution_errors']
+    else: calls.append(copy.deepcopy(calls[0]))
+    result = score_case(reference(case_id), calls)
+    assert result['tool_selection']['status'] == 'fail'
+    assert result['structured_arguments']['status'] == 'not_assessed'
 
 
 @pytest.mark.parametrize('field,value', [
     ('company','CITIBANK, N.A.'), ('product','Mortgage'),
     ('start_date','2025-07-01'), ('end_date','2025-09-01'),
-    ('issue','Fees or interest'), ('sub_issue','An unintended sub-issue'),
-])
-def test_paraphrase_adjudication_never_ignores_structured_scope(field, value):
-    reference = next(c for c in load_dataset().cases if c.id == 'chase_august_examples')
-    actual = reference.expected_tool_calls[0].model_dump()
-    actual['arguments'].update(question='Describe consumer difficulties', **{field:value})
-    result = grade(reference,[actual])
-    assert not result['passed'] and not result['free_text_only_mismatch']
-    assert any(field in d.get('differences', {}) for d in result['failure_details'])
+    ('issue','Fees or interest'), ('sub_issue','Unrequested sub-issue')])
+def test_wrong_filters_fail_arguments_without_changing_tool_selection(field,value):
+    ref=reference('chase_august_examples')
+    got=ref.expected_tool_calls[0].model_dump()
+    got['arguments'].update(question='Different wording', **{field:value})
+    result=score_case(ref,[got])
+    assert result['tool_selection']['score'] == 1
+    assert result['structured_arguments']['score'] == 0
+    assert field in result['structured_arguments']['failures'][0]['differences']
+    assert result['free_text_argument_correctness']['status'] == 'not_assessed'
 
 
-def test_new_paraphrases_and_changed_intent_still_need_manual_review():
-    reference = next(c for c in load_dataset().cases if c.id == 'chase_august_examples')
-    assert not reference.accepted_alternatives  # No observed phrase added to gold labels.
-    for question in ['Describe consumer difficulties', 'Which rewards do satisfied customers praise?']:
-        actual = reference.expected_tool_calls[0].model_dump()
-        actual['arguments']['question'] = question
-        result = grade(reference,[actual])
-        assert not result['passed'] and result['manual_review_required']
-        assert result['free_text_only_mismatch']  # A review candidate, not automatic equivalence.
+@pytest.mark.parametrize('field,value', [('group_by',['company']), ('order_by','count_desc'), ('limit',11),
+                                       ('filters',{'product':['Mortgage']})])
+def test_analytics_grouping_order_limit_and_nested_filters_remain_strict(field,value):
+    ref=reference('all_months')
+    plan=next(a for a in ref.accepted_alternatives if a.calls[0].name=='analyze_complaints')
+    calls=[c.model_dump() for c in plan.calls]
+    calls[0]['arguments'][field]=value
+    result=score_case(ref,calls)
+    assert result['tool_selection']['score']==1
+    assert result['structured_arguments']['score']==0
 
 
-def test_reviewed_policy_keeps_real_dependent_case_strict():
-    reference = next(c for c in load_dataset().cases if c.id == 'category_discovery_then_examples')
-    calls = [c.model_dump() for c in reference.expected_tool_calls]
-    assert reference.order == 'strict' and len(calls) > 1
-    assert grade(reference,calls)['passed']
-    result = grade(reference,list(reversed(calls)))
-    assert not result['passed']
-    assert any(d['kind'] == 'wrong_order' for d in result['failure_details'])
+def test_normalization_preserves_filter_set_equivalence_but_not_group_order():
+    ref=call('analyze_complaints',start_date='2025-07-01',end_date='2025-07-31',
+             filters={'company':['Bank A','Bank B']},group_by=['company','issue'])
+    got=copy.deepcopy(ref)
+    got['arguments'].update(filters={'company':[' bank b ','BANK A','Bank A']},limit=20,order_by='count_desc')
+    assert_pass(score_case(case([ref]),[got]))
+    got['arguments']['group_by'].reverse()
+    assert score_case(case([ref]),[got])['structured_arguments']['score']==0
 
 
-def reference_versions():
-    from pathlib import Path
-    base = Path(__file__).resolve().parents[1] / 'evaluation'
-    return load_dataset(base / 'references/dataset-v2.json'), load_dataset()
+@pytest.mark.parametrize('question', ['Summarize the reported difficulties.', 'Praise the rewards instead of discussing problems.'])
+def test_free_text_meaning_is_deferred_even_when_it_is_wrong(question):
+    ref=reference('chase_august_examples')
+    got=ref.expected_tool_calls[0].model_dump()
+    got['arguments']['question']=question
+    result=score_case(ref,[got])
+    assert_pass(result)
+    assert result['free_text_argument_correctness']=={'status':'not_assessed','call_indices':[0]}
+    assert 'question' not in result['structured_arguments']['checked_arguments'][0]['fields']
 
 
-def v3_added_plans():
-    previous, current = reference_versions()
-    old = {c.id: c for c in previous.cases}
-    return [(c.id, alternative.calls) for c in current.cases
-            for alternative in c.accepted_alternatives[len(old[c.id].accepted_alternatives):]]
+def test_sql_question_only_pass_reports_schema_only_not_verified_population():
+    ref=case([call('query_complaints',question='Count July credit-card complaints')])
+    result=score_case(ref,[call('query_complaints',question='Count mortgages in 2024 instead')])
+    assert_pass(result)
+    assert result['structured_arguments']['coverage']=='schema_only'
+    assert result['free_text_argument_correctness']['status']=='not_assessed'
 
 
-def test_v3_preserves_prior_datasets_primary_references_and_review_exclusions():
-    import hashlib
-    from pathlib import Path
-    base = Path(__file__).resolve().parents[1] / 'evaluation'
-    manifest = json.loads((base / 'history/manifest-v2.json').read_text())
-    for name, expected in manifest['sha256'].items():
-        assert hashlib.sha256((base / name).read_bytes()).hexdigest() == expected
-    assert hashlib.sha256((base / 'references/dataset-v1.json').read_bytes()).hexdigest() == '6f3e182235ca1958cda0542cd06375a3194f92e05df0d00e4702f30251fe485a'
-    assert hashlib.sha256((base / 'references/dataset-v2.json').read_bytes()).hexdigest() == '00cc384a0654094d51641888cbb93198910ed19b7e5473c8eb533ee70ea5c8e1'
-    assert load_dataset(base / 'references/dataset-v1.json').dataset_id.endswith('-v1')
-    previous, current = reference_versions()
-    assert current.scope == previous.scope
-    assert current.verified_categories == previous.verified_categories
-    assert [c.id for c in current.cases] == [c.id for c in previous.cases]
-    for old, new in zip(previous.cases, current.cases):
-        for field in ('question', 'category', 'expected_tool_calls', 'order', 'review_status',
-                      'expected_sql_result', 'reference_context_ids', 'reference_answer', 'future_reference_notes'):
-            assert getattr(old, field) == getattr(new, field)
-        assert new.accepted_alternatives[:len(old.accepted_alternatives)] == old.accepted_alternatives
-    assert len(v3_added_plans()) == 11
-    assert {c.id for c in current.cases if c.review_status == 'manual_review'} == {
-        'category_discovery_then_examples', 'missing_comparison_periods',
-        'ambiguous_improvement', 'missing_customer_denominator'}
-    assert len(select_cases(current)) == 22
+@pytest.mark.parametrize('depth',[1,3,5])
+def test_unspecified_retrieval_depth_accepts_the_schema_range(depth):
+    ref=call('retrieve_complaint_narratives',question='Describe disputes')
+    got=copy.deepcopy(ref);got['arguments']['top_k']=depth
+    assert_pass(score_case(case([ref],category='rag_only'),[got]))
+    ref['arguments']['top_k']=5
+    result=score_case(case([ref],category='rag_only'),[got])
+    assert result['structured_arguments']['score']==int(depth==5)
 
 
-@pytest.mark.parametrize('case_id,plan', v3_added_plans())
-def test_v3_added_contract_plans_match_and_independent_calls_may_reverse(case_id, plan):
-    from evaluation.schema import argument_errors
-    reference = next(c for c in load_dataset().cases if c.id == case_id)
-    calls = [c.model_dump() for c in plan]
-    assert all(not argument_errors(c['name'], c['arguments']) for c in calls)
-    assert grade(reference, calls)['passed']
-    if len(calls) > 1:
-        assert reference.order == 'flexible'
-        assert grade(reference, list(reversed(calls)))['passed']
+@pytest.mark.parametrize('change', [{'top_k':0},{'top_k':6},{'top_k':8},{'top_k':10},{'top_k':11},{'top_k':'5'},{'top_k':True},
+                                   {'question':' '},{'question':'x'*4001},{'question':None},{'unknown':1}])
+def test_schema_errors_fail_arguments_but_not_matching_tool_names(change):
+    ref=call('retrieve_complaint_narratives',question='Describe disputes')
+    got=copy.deepcopy(ref);got['arguments'].update(change)
+    result=score_case(case([ref],category='rag_only'),[got])
+    assert result['tool_selection']['score']==1
+    assert result['structured_arguments']['score']==0
+    assert not result['structured_arguments']['schema_valid']
 
 
-@pytest.mark.parametrize('case_id,plan', v3_added_plans())
-@pytest.mark.parametrize('change', ['wrong_date', 'extra_call', 'missing_call'])
-def test_v3_alternatives_do_not_relax_dates_or_call_multiplicity(case_id, plan, change):
-    reference = next(c for c in load_dataset().cases if c.id == case_id)
-    calls = [c.model_dump() for c in plan]
-    if change == 'wrong_date':
-        calls[0]['arguments']['end_date'] = '2025-12-30'
-    elif change == 'extra_call':
-        calls.append(copy.deepcopy(calls[0]))
-    else:
-        calls.pop()
-    assert not grade(reference, calls)['passed']
+def test_missing_free_text_argument_is_not_excused_by_deferred_meaning():
+    ref=case([call('query_complaints',question='Count complaints')])
+    result=score_case(ref,[call('query_complaints')])
+    assert result['tool_selection']['score']==1
+    assert result['structured_arguments']['score']==0
 
 
-@pytest.mark.parametrize('case_id,field,bad_value', [
-    ('chase_august_count_and_examples', 'company', ['CITIBANK, N.A.']),
-    ('chase_august_count_and_examples', 'company', None),
-    ('chase_august_count_and_examples', 'product', ['Mortgage']),
-    ('fees_august_count_and_examples', 'issue', ['Incorrect category']),
-    ('fees_august_count_and_examples', 'issue', None),
-    ('fees_august_count_and_examples', 'sub_issue', ['Unrequested category']),
-])
-def test_v3_combined_analytics_keeps_every_structured_filter(case_id, field, bad_value):
-    reference = next(c for c in load_dataset().cases if c.id == case_id)
-    plan = next(a for a in reference.accepted_alternatives if a.calls[0].name == 'analyze_complaints')
-    calls = [c.model_dump() for c in plan.calls]
-    filters = calls[0]['arguments']['filters']
-    if bad_value is None:
-        filters.pop(field)
-    else:
-        filters[field] = bad_value
-    assert not grade(reference, calls)['passed']
+def test_strict_and_flexible_order_and_repeated_tools():
+    first,second=call(),call(start_date='2025-08-01',end_date='2025-08-31',product='Credit card')
+    assert_pass(score_case(case([first,second]),[second,first]))
+    # Names cannot distinguish repeated calls; their structured positions can.
+    strict=score_case(case([first,second],order='strict'),[second,first])
+    assert strict['tool_selection']['score']==1 and strict['structured_arguments']['score']==0
+    duplicate=score_case(case([first,second]),[first,first])
+    assert duplicate['structured_arguments']['score']==0
+    ref=reference('category_discovery_then_examples')
+    calls=[c.model_dump() for c in ref.expected_tool_calls]
+    assert_pass(score_case(ref,calls))
+    assert score_case(ref,list(reversed(calls)))['tool_selection']['score']==0
 
 
-@pytest.mark.parametrize('field,value', [('group_by', ['company']), ('order_by', 'count_desc'), ('limit', 11)])
-def test_v3_month_series_does_not_relax_grouping_order_or_completeness(field, value):
-    reference = next(c for c in load_dataset().cases if c.id == 'all_months')
-    plan = next(a for a in reference.accepted_alternatives if a.calls[0].name == 'analyze_complaints')
-    calls = [c.model_dump() for c in plan.calls]
-    calls[0]['arguments'][field] = value
-    assert not grade(reference, calls)['passed']
+def test_flexible_matching_handles_explicit_and_unspecified_depth_together():
+    flexible=call('retrieve_complaint_narratives',question='Describe disputes')
+    explicit=copy.deepcopy(flexible);explicit['arguments']['top_k']=5
+    other=copy.deepcopy(flexible);other['arguments']['top_k']=3
+    assert_pass(score_case(case([flexible,explicit],category='rag_only'),[explicit,other]))
+    assert score_case(case([explicit,explicit],category='rag_only'),[explicit,other])['structured_arguments']['score']==0
 
 
-def test_v3_does_not_automatically_accept_depth_changes_or_snapshot_ranking():
-    reference = next(c for c in load_dataset().cases if c.id == 'capital_one_september_examples')
-    for depth in (1, 10):
-        calls = [c.model_dump() for c in reference.expected_tool_calls]
-        calls[0]['arguments']['top_k'] = depth
-        assert not grade(reference, calls)['passed']
-    ranking = next(c for c in load_dataset().cases if c.id == 'company_ranking')
-    assert not ranking.accepted_alternatives
-    actual = call('analyze_complaints', start_date='2025-01-01', end_date='2025-12-31',
-                  group_by=['company'], filters={'product':['Credit card']}, order_by='count_desc', limit=5)
-    assert not grade(ranking, [actual])['passed']
+def test_alternative_plans_cannot_be_mixed_field_by_field():
+    # Use real RAG contracts: each alternative supplies a distinct population.
+    a=call('retrieve_complaint_narratives',question='Problems',company='Bank A',start_date='2025-07-01')
+    b=call('retrieve_complaint_narratives',question='Problems',company='Bank B',start_date='2025-08-01')
+    ref=case([a],category='rag_only',accepted_alternatives=[{'reason':'Synthetic approved alternative','calls':[b]}])
+    got=copy.deepcopy(a);got['arguments']['start_date']='2025-08-01'
+    assert score_case(ref,[got])['structured_arguments']['score']==0
+    assert_pass(score_case(ref,[b]))
 
 
-# Minimal selected-call regression fixtures from the preserved v2 run.
-# These are known failures, never reference alternatives; no narratives or API outputs.
-KNOWN_V2_ROUTING_PROBLEM_TRACES = {'narrative_coverage': [{'name': 'get_complaint_count_filtered',
+def test_no_tool_and_unavailable_results_have_honest_denominators():
+    ref=case([],category='clarification_unsupported')
+    correct=score_case(ref,[])
+    missing=score_case(ref,[],observed=False)
+    assert correct['tool_selection']['score']==1
+    assert correct['structured_arguments']['status']=='not_applicable'
+    assert missing['tool_selection']['score'] is None
+    assert missing['structured_arguments']['status']=='unavailable'
+    summary=summarize([correct,missing],2)
+    assert summary['tool_selection']['evaluated']==1 and summary['tool_selection']['accuracy']==1
+    assert summary['structured_arguments']['evaluated']==0 and summary['structured_arguments']['accuracy'] is None
+
+
+def fixture_agent(messages):
+    a=agent();sequence=iter(messages)
+    def create(**kwargs):
+        message=next(sequence)
+        if isinstance(message,Exception): raise message
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)],usage=None)
+    a.client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    a.tool_registry={'get_complaint_count':lambda **kwargs:{'count':3}}
+    return a
+
+
+def test_invalid_json_is_captured_before_tool_dispatch():
+    message=Message('get_complaint_count',{})
+    message.tool_calls[0].function.arguments='not JSON'
+    trace=SelectionTrace();trace.observe(message)
+    result=score_case(case(),trace.calls)
+    assert result['tool_selection']['score']==1 and result['structured_arguments']['score']==0
+    assert trace.calls[0]['capture_error']=='invalid_argument_json'
+
+
+@pytest.mark.parametrize('failure',['late_api','tool'])
+def test_execution_failure_does_not_change_observed_selection_scores(failure):
+    a=fixture_agent([Message('get_complaint_count',call()['arguments']),
+                     TimeoutError('fixture') if failure=='late_api' else Message(content='Unavailable')])
+    if failure=='tool':
+        a.tool_registry['get_complaint_count']=lambda **kw:{'status':'error','error':'Fixture unavailable'}
+    result=evaluate_case(case(),a.ask)
+    assert_pass(result)
+    assert result['trace']['execution_error'] or result['trace']['executed_tool_calls'][0]['result']['status']=='error'
+    assert 'execution_errors' not in summarize([result],1)
+
+
+def test_answer_text_is_saved_but_does_not_enter_either_score():
+    a=fixture_agent([Message('get_complaint_count',call()['arguments']),Message(content='9,378 complaints.')])
+    result=evaluate_case(case(),a.ask)
+    assert_pass(result)
+    assert result['trace']['raw_model_answer']=='9,378 complaints.'
+    assert result['trace']['final_answer'] is not None
+    assert 'answer_correctness' not in result
+
+
+def test_first_request_failure_is_unavailable_not_a_no_tool_pass():
+    def fail(*args,**kwargs): raise RuntimeError('fixture secret must not be logged')
+    result=evaluate_case(case([],category='clarification_unsupported'),fail)
+    assert result['tool_selection']['status']=='unavailable'
+    assert result['trace']['execution_error']=={'exception_type':'RuntimeError'}
+
+
+# Previously observed negative traces remain small evaluator regression fixtures.
+KNOWN_ROUTING_PROBLEM_TRACES = {'narrative_coverage': [{'name': 'get_complaint_count_filtered',
                          'arguments': {'product': 'Credit card',
                                        'start_date': '2025-01-01',
                                        'end_date': '2025-12-31',
@@ -511,10 +331,106 @@ KNOWN_V2_ROUTING_PROBLEM_TRACES = {'narrative_coverage': [{'name': 'get_complain
                                                     'end_date': '2025-08-31'}}]}
 
 
-@pytest.mark.parametrize('case_id,actual', list(KNOWN_V2_ROUTING_PROBLEM_TRACES.items()))
-def test_v3_does_not_accept_six_observed_problem_traces(case_id, actual):
-    reference = next(c for c in load_dataset().cases if c.id == case_id)
-    result = grade(reference, copy.deepcopy(actual))
-    assert not result['passed']
-    assert result['failure_details']
-    assert not result['free_text_only_mismatch']
+@pytest.mark.parametrize('case_id,actual', list(KNOWN_ROUTING_PROBLEM_TRACES.items()))
+def test_known_unnecessary_or_unsupported_tool_plans_still_fail(case_id,actual):
+    assert score_case(reference(case_id),actual)['tool_selection']['score']==0
+
+
+def saved_report(tmp_path,case_id='july_count'):
+    ref=reference(case_id)
+    payload={'mode':'live_application','ragas_version':'0.4.3',
+        'dataset_sha256':hashlib.sha256(DEFAULT_DATASET.read_bytes()).hexdigest(),
+        'cases':[{'id':ref.id,'question':ref.question,
+            'actual_tool_calls':[c.model_dump() for c in ref.expected_tool_calls],
+            'executed_tool_calls':[{'tool_name':'fixture','result':{'evidence':'Synthetic narrative'}}],
+            'raw_model_answer':'Original answer','final_answer':'Rendered answer',
+            'ragas_score':0.25,'score':0,'passed':False,
+            'execution_error':{'exception_type':'TimeoutError'},'tool_execution_errors':[],
+            'api_usage':{'outbound_requests':2}}]}
+    path=tmp_path/(case_id+'.json');path.write_text(json.dumps(payload));return path
+
+
+def test_replay_preserves_full_traces_and_legacy_scores_without_using_them(tmp_path,monkeypatch):
+    monkeypatch.setattr('tool_calling.ComplaintToolAgent.ask',lambda *a,**k:pytest.fail('Replay must not call the agent'))
+    source=saved_report(tmp_path);before=source.read_bytes();output=tmp_path/'replay.json'
+    assert main(['--replay',str(source),'--case','july_count','--output',str(output)])==0
+    report=json.loads(output.read_text());item=report['cases'][0]
+    assert_pass(item)
+    assert report['new_api_requests']==0
+    assert item['historical_scores']=={'ragas_score':0.25,'score':0,'passed':False}
+    assert item['trace']['executed_tool_calls']==json.loads(before)['cases'][0]['executed_tool_calls']
+    assert item['trace']['raw_model_answer']=='Original answer' and item['trace']['final_answer']=='Rendered answer'
+    assert item['trace']['api_usage']=={'outbound_requests':2}
+    assert source.read_bytes()==before
+    assert 'raw_ragas_mean' not in report['summary'] and 'execution_errors' not in report['summary']
+    second=tmp_path/'replayed-again.json'
+    assert main(['--replay',str(output),'--case','july_count','--output',str(second)])==0
+    again=json.loads(second.read_text())['cases'][0]
+    assert again['trace']==item['trace'] and again['historical_scores']==item['historical_scores']
+    assert again['tool_selection']==item['tool_selection']
+
+
+@pytest.mark.parametrize('problem',['hash','duplicate','missing','question','unknown_id','trace_missing',
+                                    'trace_invalid','live','approval','manual','existing_output'])
+def test_replay_rejects_invalid_inputs_and_overwrites(tmp_path,problem):
+    source=saved_report(tmp_path);payload=json.loads(source.read_text());output=tmp_path/'out.json'
+    args=['--replay',str(source),'--case','july_count','--output',str(output)]
+    if problem=='hash': payload['dataset_sha256']='wrong'
+    elif problem=='duplicate': args+=['--replay',str(source)]
+    elif problem=='missing': args+=['--case','august_count']
+    elif problem=='question': payload['cases'][0]['question']='Different task'
+    elif problem=='unknown_id': payload['cases'][0]['id']='unknown'
+    elif problem=='trace_missing': del payload['cases'][0]['actual_tool_calls']
+    elif problem=='trace_invalid': payload['cases'][0]['actual_tool_calls']=[None]
+    elif problem=='live': args+=['--live']
+    elif problem=='approval': args+=['--approve-api-calls']
+    elif problem=='manual': args+=['--case','missing_comparison_periods']
+    elif problem=='existing_output': output.write_text('Preserve')
+    source.write_text(json.dumps(payload))
+    with pytest.raises(SystemExit) as exc: main(args)
+    assert exc.value.code==2
+    assert not output.exists() or output.read_text()=='Preserve'
+
+
+def test_legacy_failure_before_completion_does_not_become_successful_no_tool(tmp_path):
+    source=saved_report(tmp_path,'outside_product_and_year');payload=json.loads(source.read_text())
+    payload['cases'][0]['raw_model_answer']=None
+    source.write_text(json.dumps(payload));output=tmp_path/'out.json'
+    main(['--replay',str(source),'--case','outside_product_and_year','--output',str(output)])
+    item=json.loads(output.read_text())['cases'][0]
+    assert item['tool_selection']['status']=='unavailable'
+    assert item['structured_arguments']['score'] is None
+
+
+def test_plan_is_offline_and_live_requires_explicit_approval(tmp_path):
+    path=tmp_path/'plan.json'
+    assert main(['--limit','2','--output',str(path)])==0
+    plan=json.loads(path.read_text())
+    assert plan['mode']=='plan_only' and plan['case_count']==2
+    assert plan['judge_requests']==0 and 'summary' not in plan
+    assert plan['assessment_scope']['assessed']==['tool_selection','structured_arguments']
+    with pytest.raises(SystemExit) as exc: main(['--live','--limit','1'])
+    assert exc.value.code==2
+
+
+def test_selection_and_unknown_model_validation(monkeypatch):
+    dataset=load_dataset()
+    for ids in (['unknown'],['july_count','july_count'],['missing_comparison_periods']):
+        with pytest.raises(ValueError): select_cases(dataset,ids)
+    with pytest.raises(ValueError): select_cases(dataset,limit=0)
+    monkeypatch.setenv('OPENAI_SQL_MODEL','unknown-model')
+    assert execution_plan(dataset,select_cases(dataset,limit=1))['estimated_usd'] is None
+
+
+def test_trace_keeps_original_draft_and_correction_separate_from_displayed_answer():
+    from test_application_safeguards import citation_repair_agent
+    correction='The consumer reported a $35 fee (#1111111).'
+    a,requests,_,_=citation_repair_agent(Message(content=correction))
+    result=evaluate_case(case(),a.ask)
+    trace=result['trace']
+    assert trace['raw_model_answer']=='The consumer reported a $35 fee.'
+    assert trace['citation_repair']['answer']==correction
+    assert trace['citation_repair']['status']=='succeeded'
+    assert trace['final_answer']==correction
+    assert len(trace['actual_tool_calls'])==len(trace['executed_tool_calls'])==1
+    assert trace['usage']['total_tokens']==90

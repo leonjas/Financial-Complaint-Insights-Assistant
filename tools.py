@@ -1,4 +1,4 @@
-from dataset import database_url, connect_readonly, dataset_scope
+from dataset import database_url, connect_readonly, dataset_scope, verified_company_label
 import difflib
 import re
 from datetime import datetime
@@ -225,27 +225,40 @@ class ComplaintSQLTools:
 
         product_norm = (product or "").strip().lower()
 
-        if frequency == "day":
-            bucket_expr = 'to_char("Date received", \'YYYY-MM-DD\')'
-        elif frequency == "week":
-            bucket_expr = 'to_char(date_trunc(\'week\', "Date received"), \'YYYY-MM-DD\')'
-        else:
-            bucket_expr = 'to_char("Date received", \'YYYY-MM\')'
+        bucket_format = 'YYYY-MM' if frequency == 'month' else 'YYYY-MM-DD'
 
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                f"""
-                SELECT {bucket_expr} AS bucket, COUNT(*) AS complaint_count
-                FROM complaints
-                WHERE lower("Product") = %s
-                  AND "Date received" BETWEEN %s::date AND %s::date
-                GROUP BY bucket
-                ORDER BY bucket
+                """
+                WITH buckets AS (
+                    SELECT generate_series(date_trunc(%s, %s::date),
+                        date_trunc(%s, %s::date), %s::interval) AS bucket
+                ), counts AS (
+                    SELECT date_trunc(%s, "Date received") AS bucket, COUNT(*) AS complaint_count
+                    FROM complaints
+                    WHERE lower("Product") = %s
+                      AND "Date received" BETWEEN %s::date AND %s::date
+                    GROUP BY bucket
+                )
+                SELECT to_char(b.bucket, %s), COALESCE(c.complaint_count, 0)
+                FROM buckets b LEFT JOIN counts c USING (bucket)
+                ORDER BY b.bucket
                 """,
-                (product_norm, s, e),
+                (frequency, s, frequency, e, '1 ' + frequency, frequency,
+                 product_norm, s, e, bucket_format),
             )
             rows = cur.fetchall()
+
+        trend = []
+        previous = None
+        for bucket, count in rows:
+            count = int(count)
+            trend.append({"bucket": bucket, "complaint_count": count,
+                          "count_change": None if previous is None else count - previous,
+                          "percentage_change": None if previous in (None, 0) else
+                              round((count - previous) * 100.0 / previous, 2)})
+            previous = count
 
         return {
             "product": product,
@@ -256,7 +269,10 @@ class ComplaintSQLTools:
             "frequency": frequency,
             # These buckets partition the complete filtered population; no LIMIT is applied.
             "total_count": sum(int(row[1]) for row in rows),
-            "rows": [{"bucket": r[0], "complaint_count": int(r[1])} for r in rows],
+            "rows": trend,
+            "definition_note": "Changes compare adjacent calendar buckets within the requested range. "
+                "Percentage change (%) = (current count - previous count) / previous count * 100, rounded to 2 decimals. "
+                "NULL means no preceding bucket or a zero denominator. Boundary buckets may cover partial periods.",
             "denominator_note": "Trend is computed from SQL population (all selected complaint records).",
         }
 
@@ -435,6 +451,11 @@ class ComplaintSQLTools:
                 available = [r[0] for r in conn.execute(
                     f'SELECT DISTINCT {column} FROM complaints WHERE {column} IS NOT NULL ORDER BY {column}')]
                 known = {v.lower() for v in available}
+                if field == 'company':
+                    resolved = [verified_company_label(v, available) for v in filters[field]]
+                    if resolved != filters[field]:
+                        filters = {**filters, field: resolved}
+                        values = sorted({v.strip().lower() for v in resolved})
                 invalid = [v for v in values if v not in known]
                 if invalid:
                     return {"error": "Unknown exact filter values; no count was computed.", "field": field,

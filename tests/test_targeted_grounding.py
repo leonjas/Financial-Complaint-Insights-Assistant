@@ -266,3 +266,153 @@ def test_literal_category_count_discloses_its_filter_without_claiming_exact_rag_
     assert errors and 'matching scope' in ' '.join(errors)
 
 
+
+
+@pytest.mark.parametrize('counts,expected', [
+    ([8105, 7919], [-2.29]), ([12, 18], [50.0]), ([8, 0, 4], [-100.0, None]),
+    ([0, 0], [None]), ([7, 7], [0.0]),
+])
+def test_trend_derivations_survive_sql_only_and_combined_rendering(counts, expected):
+    tool = ComplaintSQLTools.__new__(ComplaintSQLTools)
+    tool._date_range = lambda *args: ('2025-07-01', '2025-09-30', None)
+    rows = [(f'2025-{7+i:02d}', count) for i, count in enumerate(counts)]
+    cursor = SimpleNamespace(execute=lambda *args: None, fetchall=lambda: rows)
+    @contextmanager
+    def conn():
+        yield SimpleNamespace(cursor=lambda: cursor)
+    tool._conn = conn
+    result = tool.get_complaint_trend('Credit card', '2025-07-01', '2025-09-30', 'month')
+    assert result['total_count'] == sum(counts)
+    assert [r['percentage_change'] for r in result['rows'][1:]] == expected
+    assert result['rows'][0]['count_change'] is None
+    assert [r['count_change'] for r in result['rows'][1:]] == [b-a for a,b in zip(counts, counts[1:])]
+    result.update(population_analysis=True, evidence_scope=SCOPE)
+    call = {'tool_name':'get_complaint_trend', 'result':result}
+    for extra in ([], [rag_call()]):
+        answer, errors = agent()._validate_answer('Invented total: 9378.\n\n' + (FINDINGS if extra else ''), [call]+extra)
+        assert not errors and '9378' not in answer
+        if extra:
+            assert 'percentage' in answer and 'NULL' in answer and 'zero denominator' in answer
+            for value in expected:
+                assert ('NULL' if value is None else str(value)) in answer
+            assert 'Reported billing difficulties' in answer
+        else:
+            assert 'July 2025' in answer and 'August 2025' in answer and 'NULL' not in answer
+            for value in expected:
+                if value is None:
+                    assert 'undefined' in answer or '—' in answer
+                else:
+                    assert f'{abs(value):.2f}%' in answer
+
+
+def test_verified_total_does_not_hide_other_sql_statistics():
+    call = {'tool_name':'query_complaints', 'result':{'status':'ok', 'verified_total':12,
+        'rows':[{'total':12, 'percentage':40.0, 'growth_rate':None}]}}
+    answer, errors = agent()._validate_answer('An incorrect percentage: 99%.', [call])
+    assert not errors and '**12**' in answer and '40.0' in answer and 'NULL' in answer
+    assert '99%' not in answer
+    # Ungrouped analytics can also return a percentage; it must not be suppressed.
+    call = {'tool_name':'analyze_complaints', 'result':{'status':'ok', 'group_by':[],
+        'matched_total':12, 'matched_narrative_total':4,
+        'rows':[{'complaint_count':12,'narrative_count':4,'percent_of_matched_complaints':100.0}]}}
+    answer, errors = agent()._validate_answer('', [call])
+    assert '100.0' in answer and '**12**' in answer and '**4**' in answer and not errors
+
+
+@pytest.mark.parametrize('label', ['#1111111', 'Complaint 1111111', 'Complaint ID: 1111111',
+                                  'Complaint ID 1111111', '**Complaint 1111111**'])
+def test_explicit_source_labels_are_shared_by_validation_rendering_and_ui(label):
+    from app import extract_complaint_ids_from_text
+    from llm import cited_complaint_ids
+    raw = 'A consumer reports a $35 fee on July 12 and a thirty-day delay ('+label+').'
+    assert cited_complaint_ids(raw) == {'1111111'}
+    assert extract_complaint_ids_from_text(raw) == ['1111111']
+    assert agent()._validate_answer(raw,[rag_call()]) == (raw, [])
+    rendered, errors = agent()._validate_answer(raw,[count_call(12),rag_call()])
+    assert not errors and '$35' in rendered and 'thirty-day' in rendered and label in rendered
+
+
+@pytest.mark.parametrize('raw', ['A balance of $1111111.', 'Received 1111111 messages.',
+                               'A claim (Complaint 9999999).', 'A claim (#9999999).'])
+def test_numbers_and_unretrieved_labeled_ids_cannot_authorize_narrative_claims(raw):
+    from app import extract_complaint_ids_from_text
+    answer, errors = agent()._validate_answer(raw, [rag_call()])
+    assert errors and answer != raw
+    if '9999999' not in raw:
+        assert extract_complaint_ids_from_text(raw) == []
+
+
+def test_explicit_id_labels_do_not_turn_citation_only_output_into_findings():
+    for raw in ('Complaint 1111111', 'Supporting complaints: Complaint 1111111'):
+        rendered, errors = agent()._validate_answer(raw, [count_call(12),rag_call()])
+        assert errors and 'No cited narrative findings' in rendered
+
+
+@pytest.mark.parametrize('label', ['[1111111]', '[1111111, 2222222]', '[1111111,\n2222222]'])
+def test_bracketed_source_ids_survive_validation_rendering_and_ui(label):
+    from app import extract_complaint_ids_from_text
+    from llm import cited_complaint_ids
+    evidence = rag_call()
+    evidence['result']['rows'].append({'complaint_id':'2222222', 'citable':True})
+    claim = 'A consumer reported a $35 fee on July 12, after a thirty-day wait.'
+    for row in evidence['result']['rows']:
+        row['excerpt'] = claim
+    expected = {'1111111', '2222222'} if '2222222' in label else {'1111111'}
+    raw = claim + '\nSupporting complaints: ' + label
+    assert cited_complaint_ids(raw) == expected
+    assert extract_complaint_ids_from_text(raw) == sorted(expected)
+    assert agent()._validate_answer(raw, [evidence]) == (raw.replace(label, label.replace('\n', ' ')), [])
+    displayed, errors = agent()._validate_answer(raw, [count_call(12), evidence])
+    assert not errors and raw.replace(label,label.replace('\n',' ')) in displayed and '**12**' in displayed
+    _, errors = agent()._validate_answer(label, [count_call(12), evidence])
+    assert errors  # A list of valid IDs is not a substantive combined answer.
+
+
+@pytest.mark.parametrize('raw', ['[2025]', '[35]', '[$1111111]', '[1,111,111]',
+    '[2025-07-12]', '1111111', 'The balance was $1111111 and the wait was 35 days.'])
+def test_ordinary_numbers_are_not_promoted_to_complaint_ids(raw):
+    from llm import cited_complaint_ids
+    assert cited_complaint_ids(raw) == set()
+
+
+@pytest.mark.parametrize('label', ['[1111111, 9999999]', '[1111111, 999]', '[9999999]'])
+def test_every_grouped_citation_is_checked_even_with_one_valid_id(label):
+    rendered, errors = agent()._validate_answer('Reported fees '+label, [rag_call()])
+    assert errors and 'could not verify' in rendered
+    assert any('not retrieved as valid evidence' in error for error in errors)
+
+
+def test_omitted_or_non_citable_ids_do_not_authorize_bracket_citations():
+    evidence=rag_call()
+    evidence['result'].update(omitted_complaint_ids=['2222222'])
+    evidence['result']['rows'].append({'complaint_id':'3333333','citable':False})
+    for label in ('[1111111, 2222222]', '[1111111, 3333333]'):
+        _, errors=agent()._validate_answer('Reported fees '+label,[evidence])
+        assert errors
+
+
+@pytest.mark.parametrize('name,key', [('query_complaints','query_limit'),('analyze_complaints','limit')])
+@pytest.mark.parametrize('limit', [1,5,8,25])
+def test_explicit_sql_output_limits_are_not_a_global_five_or_twenty_row_cap(name,key,limit):
+    rows=[{'company':f'Bank {i:02d}','complaint_count':30-i} for i in range(limit)]
+    result={'status':'ok','rows':rows,key:limit}
+    answer=ComplaintToolAgent._render_sql_results([{'tool_name':name,'result':result}])
+    assert answer.count('| Bank ')==limit
+    assert 'First 20' not in answer
+
+
+def test_unbounded_sql_keeps_existing_preview_and_truncation_note():
+    rows=[{'company':f'Bank {i:02d}'} for i in range(30)]
+    answer=ComplaintToolAgent._render_sql_results([{'tool_name':'query_complaints',
+        'result':{'rows':rows,'query_limit':None,'truncated':True}}])
+    assert answer.count('| Bank ')==20 and 'First 20' in answer
+    assert 'not the complete result set' in answer
+
+
+def test_ranking_tool_contract_routes_unrepresentable_predicates_to_sql():
+    a=agent();specs={t['function']['name']:t['function'] for t in a._tool_specs()}
+    assert 'NULL/blank' in specs['query_complaints']['description']
+    assert 'SQL LIMIT N' in specs['query_complaints']['description']
+    assert 'query_complaints' in specs['analyze_complaints']['description']
+    assert 'Null groups are retained' in specs['analyze_complaints']['description']
+    assert 'Top N' in specs['analyze_complaints']['parameters']['properties']['limit']['description']
